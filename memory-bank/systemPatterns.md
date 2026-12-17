@@ -14,7 +14,7 @@ flowchart TD
     RINGBUF --> CORE0[Core 0: Task_BleTransmit (Priority 4)]
     CORE0 --> NIMBLE[NimBLE 5.0 GATT Notify (+9 dBm)]
     NIMBLE --> PHONE[Android Foreground Service]
-    PHONE -.->|Haptic Trigger Cmd| CHAR_CTRL[Control Characteristic 0xFFE2]
+    PHONE -.->|Haptic / Sleep Cmd| CHAR_CTRL[Control Characteristic 4d524649-5432-0003...]
     CHAR_CTRL --> ERM[2N2222 + 1027 Coin ERM Motor]
 ```
 

@@ -151,7 +151,11 @@ void setup() {
     digitalWrite(PIN_HAPTIC_MOTOR, LOW);
 
     // 1. Initialize IMU and calibrate zero-rate gyro offset
+    Serial.begin(115200);
+    delay(50);
+    Serial.println("[MR-Fit] Booting firmware...");
     if (!s_imu.init()) {
+        Serial.println("[MR-Fit] ERROR: IMU initialization failed!");
         // Rapid blink code if I2C bus fails
         while (true) {
             digitalWrite(PIN_STATUS_LED, !digitalRead(PIN_STATUS_LED));
@@ -159,6 +163,7 @@ void setup() {
         }
     }
     s_imu.calibrateGyro(200);
+    Serial.println("[MR-Fit] IMU initialized and calibrated.");
 
     // 2. Initialize NimBLE 5.0 Stack & Server
     NimBLEDevice::init("MR-Fit-IMU-01");
@@ -186,6 +191,11 @@ void setup() {
     pAdvertising->addServiceUUID(MRFIT_SERVICE_UUID);
     pAdvertising->setScanResponse(true);
     pAdvertising->start();
+
+    Serial.printf("[MR-Fit] BLE Advertising started.\n");
+    Serial.printf("[MR-Fit]   Service UUID: %s\n", MRFIT_SERVICE_UUID);
+    Serial.printf("[MR-Fit]   Data Char UUID: %s\n", MRFIT_CHAR_IMU_DATA_UUID);
+    Serial.printf("[MR-Fit]   Control Char UUID: %s\n", MRFIT_CHAR_CONTROL_UUID);
 
     // 3. Create FreeRTOS ring buffer (512-packet capacity)
     s_packetRingBuffer = xRingbufferCreate(RING_BUFFER_SIZE_BYTES, RINGBUF_TYPE_NOSPLIT);

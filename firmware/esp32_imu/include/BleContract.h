@@ -6,9 +6,17 @@
 // Fits within standard 23-byte BLE 4.2/5.0 ATT MTU without fragmentation or packet drops.
 // Standard UUIDs for the MR-Fit Kinetic Telemetry Service and Characteristics.
 
-#define MRFIT_SERVICE_UUID           "0000ffe0-0000-1000-8000-00805f9b34fb"
-#define MRFIT_CHAR_IMU_DATA_UUID     "0000ffe1-0000-1000-8000-00805f9b34fb"  // Notify (100 Hz binary stream)
-#define MRFIT_CHAR_CONTROL_UUID      "0000ffe2-0000-1000-8000-00805f9b34fb"  // Write (haptic triggers, tare, exercise mode)
+// Standard 128-bit UUIDs for the MR-Fit Kinetic Telemetry Service and Characteristics (8-4-4-4-12)
+// Agreed Service UUID with Engineer 4, plus proposed 0002 (Data Notify) and 0003 (Command Write)
+#define MRFIT_SERVICE_UUID           "4d524649-5432-0001-8000-00805f9b34fb"
+#define MRFIT_CHAR_IMU_DATA_UUID     "4d524649-5432-0002-8000-00805f9b34fb"  // Notify (100 Hz binary stream)
+#define MRFIT_CHAR_CONTROL_UUID      "4d524649-5432-0003-8000-00805f9b34fb"  // Write / Write-NR (Command opcode)
+
+// Command Opcodes (Written to MRFIT_CHAR_CONTROL_UUID)
+#define MRFIT_CMD_FAULT_BUZZ         0x01      // Fault double-buzz (2 x 100ms ON / 80ms OFF)
+#define MRFIT_CMD_FATIGUE_BUZZ       0x02      // Fatigue long-buzz (450ms ON)
+#define MRFIT_CMD_INTERSET_SLEEP     0x04      // Inter-set low power sleep (timer stop, IMU suspend)
+#define MRFIT_CMD_WAKE_RESUME        0x05      // Resume 100 Hz timer and IMU normal mode
 
 // Status Flags Bitmasks (Byte 19)
 #define MRFIT_FLAG_TAP_DETECTED      (1 << 0)  // Bit 0: 3-Tap Calibration Spike Detected (clock sync lock)
