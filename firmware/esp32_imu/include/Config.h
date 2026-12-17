@@ -10,7 +10,9 @@
 // --- HARDWARE ABSTRACTION COMPILER SWITCH ---
 // Set to 1 to compile for Bosch BMI270 (Production, 160 ug/rtHz noise density).
 // Set to 0 to compile for InvenSense MPU-6050 (Week-1 Cairo breadboard prototype).
+#ifndef USE_BMI270
 #define USE_BMI270                    1
+#endif
 
 #if !USE_BMI270
   #define USE_MPU6050                 1
