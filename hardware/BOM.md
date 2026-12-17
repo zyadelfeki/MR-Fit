@@ -11,7 +11,7 @@ Benchmarked against Cairo electronics retailers (Ram Electronics, Future Electro
 | **Power Management** | TP4056 Type-C Lithium Charger with DW01A Over-Discharge / Over-Current Protection | TP4056 Type-C | TP4056 Micro-USB | 35 EGP | $0.75 | Bab El-Louk Market |
 | **Energy Storage** | 3.7V 650 mAh Rechargeable LiPo Battery Pack (JST-PH 2.0 connector) | 650 mAh LiPo (4h+ runtime) | 350 mAh LiPo Cell | 160 EGP | $3.30 | Ram Electronics |
 | **Haptic Actuator** | 1027 Coin Flat ERM Vibration Motor (3V, 80mA, 12,000 RPM) + 2N2222 + 1N4007 + 1kΩ | Coin ERM Circuit | None (Buzzer) | 45 EGP | $0.95 | Bab El-Louk Passives |
-| **Physical Enclosure** | Custom 3D Printed Water-Resistant Case (PETG / SLA Tough Resin, IP54 seal) | SLA Resin Enclosure | FDM PLA Box | 120 EGP | $2.50 | Campus 3D FabLab |
+| **Physical Enclosure** | Custom 3D Printed Water-Resistant Case (PETG / SLA Tough Resin) | SLA Tough Resin Enclosure | FDM PETG Box (no PLA) | 120 EGP | $2.50 | Campus 3D FabLab |
 | **Barbell Mount** | Quick-Lock 50mm Sleeve Clamp + Neodymium Magnets ($10 \times 3$ mm) + 2mm Silicone Grip | Quick-Lock Magnetic Clamp | Velcro Strap | 90 EGP | $1.90 | Bab El-Louk Hardware |
 | **PCB & Passives** | Custom 2-Layer SMD Prototype PCB + 0.1uF / 10uF Decoupling Caps + Slide Switch | Custom 2-Layer PCB | Breadboard Wires | 110 EGP | $2.30 | Local PCB Fab / JLCPCB |
 | **TOTAL BOM** | **Complete Wearable Barbell Node** | **Production Tier** | **MVP: 430 EGP** | **~1,080 EGP** | **~$22.50 USD** | **Bab El-Louk Cairo** |

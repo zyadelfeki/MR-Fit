@@ -28,7 +28,7 @@ During explosive resistance training (especially dynamic deadlifts, cleans, and 
 
 ### Engineering Specifications:
 1. **Inner Diameter:** Exactly 50.4 mm (designed for standard Olympic barbell sleeves).
-2. **Material:** Printed in PETG (100% infill) or SLA Tough 2000 Resin for dynamic impact resistance without brittle shattering.
+2. **Material:** Printed in PETG (100% infill) or SLA Tough 2000 Resin for dynamic impact resistance without brittle shattering. **PLA is excluded** because it creeps under continuous clamping preload and cracks under barbell drop impacts.
 3. **Inner Lining:** 2.0 mm high-tack silicone rubber foam tape bonded inside the upper and lower clamping jaws.
 4. **Magnetic Anchoring:** Four embedded N52 neodymium disc magnets ($10\text{ mm diameter} \times 3\text{ mm thickness}$) press-fitted flush into the inner jaw to magnetically lock against steel barbell sleeves.
 5. **Quick-Lock Mechanism:** Over-center cam lever mechanism with an M4 stainless-steel tension screw, enabling 1-second attachment and removal between sets.

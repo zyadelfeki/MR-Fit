@@ -99,7 +99,7 @@ In the current `zyadelfeki/MR-Fit` repository, there is **zero embedded firmware
    - If the barbell tilts by even $3^\circ$, raw Z-axis acceleration leaks $9.81 \times \sin(3^\circ) \approx 0.51\text{ m/s}^2$ of gravity into horizontal axes, causing massive velocity drift after 2 seconds of integration.
    - You must run the **Madgwick Quaternion Filter ($\beta = 0.041$)** onboard at 100 Hz, rotate raw acceleration into the world frame via quaternion conjugation, and subtract $1g$ **before** transmitting linear dynamic acceleration to the phone.
 5. **PRESENTATION HALL RF & MECHANICAL SLIPPAGE DEFENSE:**
-   - Graduation defense halls have heavy 2.4 GHz Wi-Fi/Bluetooth congestion. Force ESP32 BLE TX power to maximum (`+9 dBm` / `ESP_PWR_LVL_P9`), enable BLE 5.0 channel hopping, and maintain a **512-packet circular ring buffer** in SRAM/SPI Flash to retransmit if a connection hiccup occurs mid-set.
+   - Graduation defense halls have heavy 2.4 GHz Wi-Fi/Bluetooth congestion. Force ESP32 BLE TX power to maximum (`+9 dBm` / `ESP_PWR_LVL_P9`), enable BLE 5.0 channel hopping, and maintain a **512-packet circular ring buffer in SRAM only** for burst catch-up on reconnect if a connection hiccup occurs mid-set. *(Note: BLE notifications are unacknowledged, so per-packet ACK tracking is not used; SPI Flash must NOT be written at 100 Hz due to flash wear. Because the 6-bit sequence number wraps every 64 packets, the phone must order replayed packets by `timestamp_ms`.)*
    - Line the inner jaw of the 3D-printed barbell clamp with $2\text{ mm}$ silicone rubber tape + neodymium magnets so the sensor cannot rotate around the barbell sleeve during deadlift floor impacts.
 
 ## 3. Hardware Bill of Materials (Bab El-Louk / Cairo Procurement Target: ~1,080 EGP)
@@ -107,7 +107,7 @@ In the current `zyadelfeki/MR-Fit` repository, there is **zero embedded firmware
 - **IMU:** `Bosch BMI270 Breakout` (Production, ~280 EGP; 160 $\mu g/\sqrt{\text{Hz}}$ noise density, built-in anti-aliasing filter) + `MPU-6050` (~100 EGP, Week-1 bench test backup)
 - **Power & Charging:** `TP4056 Type-C Module with DW01A Over-Discharge Protection` (~35 EGP) + `3.7V 650mAh LiPo Battery` (~160 EGP) + physical slide power switch
 - **Haptic Alert Actuator:** `1027 Flat Coin ERM Vibration Motor` + `2N2222 NPN Transistor` + `1N4007 Flyback Diode` + `1k Ohm base resistor` (~45 EGP)
-- **Mechanical Mounting:** 3D-printed SLA/PLA enclosure (~120 EGP) with **Quick-Lock 50mm Barbell Sleeve Clamp** (for Squat, Bench, Deadlift) and **L5–S1 Sacral Elastic Belt Clip** (for Bodyweight Push-Up)
+- **Mechanical Mounting:** 3D-printed **PETG or SLA Tough Resin** enclosure (~120 EGP; PLA is excluded due to creep under preload and brittle fracture under barbell impact) with **Quick-Lock 50mm Barbell Sleeve Clamp** (for Squat, Bench, Deadlift) and **L5–S1 Sacral Elastic Belt Clip** (for Bodyweight Push-Up)
 
 ## 4. Core Technical Deliverables
 
@@ -140,6 +140,23 @@ struct BleImuPacket {
 };
 #pragma pack(pop)
 // Static assertion required in code: static_assert(sizeof(BleImuPacket) == 20, "BLE packet must be 20 bytes");
+```
+
+#### Shared BLE GATT & Command Contract (Engineer 2 <-> Engineer 4)
+- **GATT UUIDs (`4d524649-5432-XXXX-8000-00805f9b34fb`):**
+  - **Service UUID:** `4d524649-5432-0001-8000-00805f9b34fb` *(Corrected 8-4-4-4-12 format; previously malformed `4d52-4649-5432-0001-...` in Engineer 4 Phase 1 — **flagged for Engineer 4 / Yahya**).*
+  - **IMU Data Characteristic (Notify, 100 Hz 20-byte `BleImuPacket`):** `4d524649-5432-0002-8000-00805f9b34fb` *(Proposed — **Pending Engineer 4 agreement**).*
+  - **Command Characteristic (Write / Write-NR, Encrypted):** `4d524649-5432-0003-8000-00805f9b34fb` *(Full 128-bit form of `0x0003`; **Pending Engineer 4 agreement**).*
+- **Command Opcodes (Phone -> ESP32 Command Characteristic):**
+  - `0x01` (**Fault Double-Buzz**): `2 x 100 ms ON / 80 ms OFF` (280 ms total).
+  - `0x02` (**Fatigue Long-Buzz**): `1 x 450 ms ON` (400–500 ms continuous pulse).
+  - `0x04` (**Inter-Set Low-Power / Sleep**): Stop 100 Hz `esp_timer`, place IMU in low-power/suspend mode, and allow BLE modem sleep while maintaining the GATT connection. **The phone must NOT depend on `status_flags` (including `0x02` dwell) while the ESP32 is in `0x04` sleep.**
+  - `0x05` (**Wake / Resume**): Resume IMU normal mode and restart the 100 Hz `esp_timer` + notifications immediately. *(Any valid BLE write to the Command Characteristic also wakes the node; IMU any-motion interrupt may be added as an optional hardware wake path.)*
+- **Stationary Dwell Flag (`status_flags` bit `0x02`):**
+  - Firmware enforces the **> 2.0 s** continuous zero-motion dwell timer (200 consecutive 100 Hz samples with smoothed accel variance `< 0.25 m/s^2`) before setting bit `0x02`. The phone may additionally debounce on receipt.
+- **BLE Security & First-Time Pairing Flow (Mode 1 Level 3, AES-128):**
+  - On first pairing, Android initiates bonding and the user enters a 6-digit passkey once; both the ESP32 (NVS) and Android persist the bond. Subsequent launches reconnect and encrypt automatically using the stored bond without re-entering the passkey.
+  - **Hardware Tradeoff Callout:** The wearable pod has no screen, so `DISPLAY_ONLY` IO capability uses a static/per-build passkey (e.g. printed on the enclosure). Every pod built with the same default passkey shares that code unless provisioned per unit.
 
 
 
@@ -298,15 +315,15 @@ In the current `zyadelfeki/MR-Fit` repository:
 
 ### Deliverable A: 7-Phase Android Jetpack Compose Workout Workflow (`/mobile/app/ui/`)
 Implement the exact 7-step operational flow designed for the **7-Minute Graduation Defense Demo**:
-1. **Phase 1 — Launch & Auto-Pair (2–4 s):** Scan BLE for Service UUID `4d52-4649-5432-0001-8000-00805f9b34fb`, auto-bond to the known ESP32-S3 MAC address (BLE Security Mode 1 Level 3 / AES-128), and display live battery `%` and a `100 Hz` incoming telemetry waveform indicator.
+1. **Phase 1 — Launch & Auto-Pair (2–4 s):** Scan BLE for Service UUID `4d524649-5432-0001-8000-00805f9b34fb` *(corrected 8-4-4-4-12 UUID; previously malformed `4d52-4649-5432-0001-8000-00805f9b34fb`)*, auto-bond to the known ESP32-S3 MAC address (BLE Security Mode 1 Level 3 / AES-128; passkey entered once on first pair, persisted thereafter), and display live battery `%` and a `100 Hz` incoming telemetry waveform indicator. Subscribe to IMU Data Characteristic `4d524649-5432-0002-8000-00805f9b34fb` *(Pending Engineer 4 agreement)*.
 2. **Phase 2 — Exercise Selection (3 s):** 4 high-contrast cards (`Barbell Back Squat`, `Conventional Deadlift`, `Flat Barbell Bench Press`, `Bodyweight Push-Up`) plus Target Training Goal toggle (`Max Strength: 20% VL Cap` vs. `Hypertrophy: 30% VL Cap`).
 3. **Phase 3 — Positioning Check (5 s):** Render Engineer 1's CameraX preview with the onscreen framing bounding box and trigger Android `TextToSpeech` voice prompt: *"Step back 2 meters."*
 4. **Phase 4 — 3-Tap Calibration (3 s):** Prompt lifter to tap the barbell 3 times; confirm `status_flags & 0x01` from Engineer 2's BLE stream and lock $\Delta t_{\text{offset}}$ with Engineer 3's sync module.
 5. **Phase 5 — Live Set Execution (Dynamic 60 Hz UI):**
    - Render the real-time 17-joint skeletal overlay (`GREEN` = clean, `YELLOW` = incomplete ROM, `RED` = valgus/lumbar fault).
    - Display huge, gym-readable HUD metrics: **Rep Count**, **Peak Depth/Angle (`104°`)**, **Live Concentric MPV (`0.72 m/s`)**, and **Velocity Loss Bar (`%VL`)**.
-   - When Engineer 3's engine flags a fault or crosses the `%VL` threshold, fire an immediate audible tone + write `0x01` (fault double-buzz) or `0x02` (fatigue long-buzz) to Engineer 2's BLE Command Characteristic (`0x0003`).
-6. **Phase 6 — Automatic Set Conclusion (Immediate):** Detect `status_flags & 0x02` (barbell racked / zero-motion dwell $> 2.0\text{ s}$), send `0x04` (inter-set light sleep) to the ESP32, drop camera analysis to `10 FPS`, and persist the set to local encrypted **Room + SQLCipher (AES-256)** storage.
+   - When Engineer 3's engine flags a fault or crosses the `%VL` threshold, fire an immediate audible tone + write `0x01` (fault double-buzz: 2x100ms ON / 80ms OFF) or `0x02` (fatigue long-buzz: 450ms ON) to Engineer 2's BLE Command Characteristic (`4d524649-5432-0003-8000-00805f9b34fb` / `0x0003`).
+6. **Phase 6 — Automatic Set Conclusion (Immediate):** Detect `status_flags & 0x02` (barbell racked / zero-motion dwell $> 2.0\text{ s}$, enforced by firmware), send `0x04` (inter-set low-power sleep) to the ESP32, drop camera analysis to `10 FPS`, and persist the set to local encrypted **Room + SQLCipher (AES-256)** storage. Do not rely on `status_flags` while the ESP32 is asleep; send `0x05` (Wake/Resume) before the next set.
 7. **Phase 7 — Rest Interval Audit Card (60–90 s):** Sync the compressed `SetSummaryPayload` over HTTPS/WebSockets to the local FastAPI server and display the structured **MQS Breakdown** + **Role-Constrained SLM Coaching Prescription**.
 
 ### Deliverable B: PostgreSQL + TimescaleDB Schema Upgrade (`/database/schema_v2_timescale.sql`)
