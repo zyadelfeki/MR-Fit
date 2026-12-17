@@ -169,19 +169,29 @@ void setup() {
     NimBLEDevice::init("MR-Fit-IMU-01");
     NimBLEDevice::setPower(BLE_TX_POWER_LEVEL); // +9 dBm maximum RF boost
 
+    // Configure Security: Mode 1 Level 3 (Authentication + Bonding + MITM passkey)
+    // bond = true, mitm = true, sc (Secure Connections) = true
+    NimBLEDevice::setSecurityAuth(true, true, true);
+    NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY);
+    NimBLEDevice::setSecurityPasskey(BLE_STATIC_PASSKEY);
+    NimBLEDevice::setSecurityInitKey(BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID);
+    NimBLEDevice::setSecurityRespKey(BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID);
+
     s_pServer = NimBLEDevice::createServer();
     s_pServer->setCallbacks(new ServerCallbacks());
 
     NimBLEService* pService = s_pServer->createService(MRFIT_SERVICE_UUID);
 
+    // IMU Data: Notify requires authenticated encryption to protect telemetry stream
     s_pDataChar = pService->createCharacteristic(
         MRFIT_CHAR_IMU_DATA_UUID,
-        NIMBLE_PROPERTY::NOTIFY
+        NIMBLE_PROPERTY::NOTIFY | NIMBLE_PROPERTY::READ_ENC | NIMBLE_PROPERTY::READ_AUTHEN
     );
 
+    // Command: Write / Write-NR requires authenticated encryption
     s_pControlChar = pService->createCharacteristic(
         MRFIT_CHAR_CONTROL_UUID,
-        NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR
+        NIMBLE_PROPERTY::WRITE_ENC | NIMBLE_PROPERTY::WRITE_AUTHEN
     );
     s_pControlChar->setCallbacks(new ControlCharCallbacks());
 

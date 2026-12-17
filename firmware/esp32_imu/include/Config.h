@@ -51,6 +51,9 @@
 // Maximum BLE RF Output (+9 dBm) to overcome congested presentation halls
 #define BLE_TX_POWER_LEVEL            ESP_PWR_LVL_P9
 
+// BLE Security Configuration (Mode 1 Level 3 / AES-128 authenticated passkey bonding)
+#define BLE_STATIC_PASSKEY            123456      // Fixed 6-digit passkey for headless pod pairing
+
 // --- 3-TAP DETECTION CALIBRATION THRESHOLDS ---
 #define TAP_THRESHOLD_G               2.5f        // Vertical jerk acceleration > 2.5g
 #define TAP_WINDOW_MS                 3000        // Must detect 3 spikes within 3.0 seconds
