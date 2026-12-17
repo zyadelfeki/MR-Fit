@@ -44,9 +44,8 @@
 #define GRAVITY_MSS                   9.80665f
 
 // --- BLE BUFFER & TRANSMISSION DEFENSE ---
-// 512-packet circular ringbuffer in internal SRAM protects against 2.4 GHz RF collisions
+// 512-packet circular ringbuffer in internal SRAM (5.12s @ 100 Hz) protects against 2.4 GHz RF drops
 #define RING_BUFFER_PACKET_CAPACITY   512
-#define RING_BUFFER_SIZE_BYTES        (20 * RING_BUFFER_PACKET_CAPACITY)
 
 // Maximum BLE RF Output (+9 dBm) to overcome congested presentation halls
 #define BLE_TX_POWER_LEVEL            ESP_PWR_LVL_P9

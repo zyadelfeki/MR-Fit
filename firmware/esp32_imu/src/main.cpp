@@ -1,7 +1,6 @@
 #include <Arduino.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-#include <freertos/ringbuf.h>
 #include <esp_timer.h>
 #include <NimBLEDevice.h>
 
@@ -9,13 +8,16 @@
 #include "BleContract.h"
 #include "ImuDriver.h"
 #include "MadgwickAHRS.h"
+#include "PacketRingBuffer.h"
 
 // --- GLOBALS & HANDLES ---
-static RingbufHandle_t s_packetRingBuffer = NULL;
+static PacketRingBuffer<RING_BUFFER_PACKET_CAPACITY> s_packetRingBuffer;
+static portMUX_TYPE s_ringMux = portMUX_INITIALIZER_UNLOCKED;
 static esp_timer_handle_t s_sampleTimer = NULL;
 static SemaphoreHandle_t s_sampleTriggerSem = NULL;
 static QueueHandle_t s_hapticCmdQueue = NULL;
 static volatile bool s_isSleeping = false;
+static volatile uint32_t s_tickTimestampMs = 0;
 
 static ImuDriver s_imu;
 static MadgwickAHRS s_ahrs(IMU_SAMPLE_RATE_HZ, MADGWICK_BETA);
@@ -28,10 +30,29 @@ static uint8_t s_rollingSeq = 0;
 
 // Hardware Microsecond Timer Callback (Fires every 10,000 us = 100.0 Hz)
 // Since dispatch_method is ESP_TIMER_TASK, this runs in timer task context: use xSemaphoreGive
+// Capture timestamp_ms right at the timer tick before waking Task_ImuSample
 static void onSampleTimer(void* arg) {
     if (!s_isSleeping && s_sampleTriggerSem != NULL) {
+        s_tickTimestampMs = (uint32_t)(esp_timer_get_time() / 1000ULL);
         xSemaphoreGive(s_sampleTriggerSem);
     }
+}
+
+// Piecewise-linear LiPo voltage-to-percent curve using eFuse-calibrated analogReadMilliVolts()
+// Accounts for 1:2 resistive voltage divider (100k / 100k): V_bat = 2 * V_adc
+static uint8_t readBatteryPercent() {
+    uint32_t adcMv = analogReadMilliVolts(PIN_BATTERY_ADC);
+    float batMv = (float)adcMv * 2.0f;
+
+    if (batMv >= 4200.0f) return 100;
+    if (batMv <= 3400.0f) return 0;
+
+    // Piecewise LiPo discharge curve (4.20V -> 100%, 4.05V -> 85%, 3.85V -> 55%, 3.70V -> 25%, 3.55V -> 8%, 3.40V -> 0%)
+    if (batMv >= 4050.0f) return (uint8_t)(85.0f + (batMv - 4050.0f) * (15.0f / 150.0f));
+    if (batMv >= 3850.0f) return (uint8_t)(55.0f + (batMv - 3850.0f) * (30.0f / 200.0f));
+    if (batMv >= 3700.0f) return (uint8_t)(25.0f + (batMv - 3700.0f) * (30.0f / 150.0f));
+    if (batMv >= 3550.0f) return (uint8_t)(8.0f  + (batMv - 3550.0f) * (17.0f / 150.0f));
+    return (uint8_t)((batMv - 3400.0f) * (8.0f / 150.0f));
 }
 
 // Forward declarations for power states
@@ -135,7 +156,7 @@ void Task_ImuSample(void* pvParameters) {
     while (true) {
         // Wait for deterministic 100 Hz hardware timer trigger
         if (xSemaphoreTake(s_sampleTriggerSem, portMAX_DELAY) == pdTRUE) {
-            uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
+            uint32_t now_ms = s_tickTimestampMs;
 
             float ax, ay, az, gx, gy, gz;
             if (s_imu.readSensor(ax, ay, az, gx, gy, gz)) {
@@ -146,14 +167,12 @@ void Task_ImuSample(void* pvParameters) {
                 float ax_dyn, ay_dyn, az_dyn;
                 s_ahrs.computeWorldDynamicAccel(ax, ay, az, ax_dyn, ay_dyn, az_dyn);
 
-                // 3. Evaluate 3-Tap Sync and Stationary Dwell (> 2.0s)
-                bool tap = s_imu.checkThreeTap(az, now_ms);
+                // 3. Evaluate 3-Tap Sync (world-frame vertical dynamic accel) and Stationary Dwell (> 2.0s)
+                bool tap = s_imu.checkThreeTap(az_dyn, now_ms);
                 bool dwell = s_imu.checkStationaryDwell(ax, ay, az, now_ms);
 
-                // 4. Sample battery percentage via ADC voltage divider
-                int rawAdc = analogRead(PIN_BATTERY_ADC);
-                // 3.7V LiPo: 4.2V max (ADC ~2450) to 3.4V min (ADC ~1980)
-                uint8_t batteryPct = (uint8_t)constrain(map(rawAdc, 1980, 2450, 0, 100), 0, 100);
+                // 4. Sample calibrated battery percentage via ADC voltage divider
+                uint8_t batteryPct = readBatteryPercent();
 
                 // 5. Pack into strict 20-byte binary packet
                 BleImuPacket packet;
@@ -174,8 +193,10 @@ void Task_ImuSample(void* pvParameters) {
                 packet.status_flags = flags;
                 s_rollingSeq = (s_rollingSeq + 1) & 0x3F;
 
-                // 6. Push to thread-safe FreeRTOS ring buffer
-                xRingbufferSend(s_packetRingBuffer, &packet, sizeof(BleImuPacket), 0);
+                // 6. Push to fixed 512-packet SRAM circular buffer (evicts oldest on overflow)
+                taskENTER_CRITICAL(&s_ringMux);
+                s_packetRingBuffer.push(packet);
+                taskEXIT_CRITICAL(&s_ringMux);
             }
         }
     }
@@ -183,18 +204,28 @@ void Task_ImuSample(void* pvParameters) {
 
 // --- TASK 2: BLE NOTIFICATION TRANSMIT (PINNED TO CORE 0) ---
 void Task_BleTransmit(void* pvParameters) {
+    BleImuPacket packet;
     while (true) {
-        size_t itemSize;
-        BleImuPacket* pPacket = (BleImuPacket*)xRingbufferReceive(
-            s_packetRingBuffer, &itemSize, pdMS_TO_TICKS(20)
-        );
+        if (!s_bleConnected || s_pDataChar == nullptr) {
+            // Do NOT pop packets while disconnected; retain up to 512 samples (5.12s) in SRAM
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
 
-        if (pPacket != NULL) {
-            if (s_bleConnected && s_pDataChar != nullptr) {
-                s_pDataChar->setValue((uint8_t*)pPacket, sizeof(BleImuPacket));
-                s_pDataChar->notify();
+        bool hasPacket = false;
+        size_t backlog = 0;
+        taskENTER_CRITICAL(&s_ringMux);
+        hasPacket = s_packetRingBuffer.pop(packet);
+        backlog = s_packetRingBuffer.size();
+        taskEXIT_CRITICAL(&s_ringMux);
+
+        if (hasPacket) {
+            s_pDataChar->setValue((uint8_t*)&packet, sizeof(BleImuPacket));
+            s_pDataChar->notify();
+            // Throttle burst catch-up on reconnect to avoid saturating NimBLE mbuf pool
+            if (backlog > 1) {
+                vTaskDelay(pdMS_TO_TICKS(4));
             }
-            vRingbufferReturnItem(s_packetRingBuffer, (void*)pPacket);
         } else {
             vTaskDelay(pdMS_TO_TICKS(2));
         }
@@ -271,7 +302,7 @@ void setup() {
     Serial.printf("[MR-Fit]   Control Char UUID: %s\n", MRFIT_CHAR_CONTROL_UUID);
 
     // 3. Create queues and synchronization primitives
-    s_packetRingBuffer = xRingbufferCreate(RING_BUFFER_SIZE_BYTES, RINGBUF_TYPE_NOSPLIT);
+    s_packetRingBuffer.clear();
     s_sampleTriggerSem = xSemaphoreCreateBinary();
     s_hapticCmdQueue = xQueueCreate(8, sizeof(uint8_t));
 
