@@ -3,6 +3,10 @@
 #include <stdint.h>
 #include "Config.h"
 
+#if USE_BMI270
+#include "SparkFun_BMI270_Arduino_Library.h"
+#endif
+
 class ImuDriver {
 public:
     ImuDriver();
@@ -20,8 +24,8 @@ public:
     // Detect 3 vertical taps (> 2.5g) within a 3-second window
     bool checkThreeTap(float az_raw, uint32_t now_ms);
 
-    // Evaluate stationary dwell / racked status based on recent variance
-    bool checkStationaryDwell(float ax, float ay, float az);
+    // Evaluate stationary dwell / racked status (> 2.0s continuous zero-motion)
+    bool checkStationaryDwell(float ax, float ay, float az, uint32_t now_ms);
 
     // Put IMU into low-power / suspend mode
     void setLowPowerMode(bool enable);
@@ -37,11 +41,16 @@ private:
     uint32_t lastTapMs = 0;
     uint32_t tapActiveUntilMs = 0;
 
-    // Stationary dwell filter
+    // Stationary dwell filter (enforces > 2.0s continuous zero-motion)
     float movingVariance = 0.0f;
+    uint32_t dwellStartMs = 0;
+    bool isDwelling = false;
+
+#if USE_BMI270
+    BMI270 bmi270;
+#endif
 
     bool initMpu6050();
     bool initBmi270();
     bool readMpu6050(int16_t* rawAccel, int16_t* rawGyro);
-    bool readBmi270(int16_t* rawAccel, int16_t* rawGyro);
 };

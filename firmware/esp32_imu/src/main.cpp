@@ -146,9 +146,9 @@ void Task_ImuSample(void* pvParameters) {
                 float ax_dyn, ay_dyn, az_dyn;
                 s_ahrs.computeWorldDynamicAccel(ax, ay, az, ax_dyn, ay_dyn, az_dyn);
 
-                // 3. Evaluate 3-Tap Sync and Stationary Dwell
+                // 3. Evaluate 3-Tap Sync and Stationary Dwell (> 2.0s)
                 bool tap = s_imu.checkThreeTap(az, now_ms);
-                bool dwell = s_imu.checkStationaryDwell(ax, ay, az);
+                bool dwell = s_imu.checkStationaryDwell(ax, ay, az, now_ms);
 
                 // 4. Sample battery percentage via ADC voltage divider
                 int rawAdc = analogRead(PIN_BATTERY_ADC);
