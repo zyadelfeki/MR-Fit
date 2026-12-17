@@ -1,0 +1,360 @@
+Yousef:
+# ROLE BRIEFING: Engineer 1 — Computer Vision & Mobile Edge Inference Lead
+**Project:** MR-Fit 2.0 (Multimodal Sensor Fusion, Edge Kinematics & Biomechanical Intelligence for Resistance Training)
+**Repository:** https://github.com/zyadelfeki/MR-Fit
+**Owned Directories:** `/mobile/vision/` (Android Kotlin/Edge Runtime) & `/ai/vision_export/` (Model Quantization & ONNX Export)
+
+## 1. Context & Why We Are Replacing the MR-Fit 1.0 Vision Stack
+In MR-Fit 1.0, pose estimation was implemented inside a Next.js web browser (`frontend/app/dashboard/form-analysis/page.tsx`) by dynamically loading `@mediapipe/pose/pose.js` from a CDN over a browser `MediaStream`. 
+- **Why MR-Fit 1.0 fails:** WebGL inside a single-threaded browser event loop drops inference to 11–14 FPS on mid-tier Android phones, introduces 15–40 ms garbage-collection jitter, lacks camera intrinsic calibration, and applies zero temporal smoothing (making velocity and acceleration derivatives unusable).
+- **Your Mission in MR-Fit 2.0:** Replace the browser vision script with a deterministic, 30 FPS native Android edge vision pipeline running **RTMPose-s (SimCC)** via **ONNX Runtime Mobile** (with **MediaPipe BlazePose Heavy Native SDK** as the fallback), paired with an **Adaptive One-Euro Temporal Filter** and a **Pre-Set Camera Positioning Validator**.
+
+## 2. CRITICAL ARCHITECTURE NOTICES (READ BEFORE WRITING CODE)
+1. **AVOID THE RAW C++ JNI TRAP (KOTLIN-FIRST EXECUTION):**
+   - Do **not** spend weeks writing custom C++ JNI memory wrappers or manual `libyuv` CMake builds from scratch unless strictly necessary.
+   - Start with the official **ONNX Runtime Mobile Android Kotlin/Java API** (`com.microsoft.onnxruntime:onnxruntime-android`) configured with the **NNAPI** or **QNN** hardware execution provider (or the official **MediaPipe Tasks Vision Android SDK** `com.google.mediapipe:tasks-vision` as your Week-1 baseline).
+   - To achieve zero-GC frame ingestion in Kotlin, reuse pre-allocated direct `ByteBuffer` / `FloatBuffer` instances across frames rather than allocating new arrays inside `ImageAnalysis.Analyzer`.
+2. **STRICT SCOPE & LEGACY REPO ISOLATION:**
+   - Do **not** edit or extend `frontend/app/dashboard/form-analysis/page.tsx`. That code is legacy v1.
+   - Limit all vision validation and bounding-box guides strictly to our **4 core exercises**: **Barbell Back Squat, Conventional Deadlift, Flat Barbell Bench Press, and Bodyweight Push-Up**.
+3. **ZERO-STORAGE PRIVACY & THERMAL THROTTLING BUDGET:**
+   - Camera frames (`YUV_420_888`) must stay strictly inside volatile memory (`ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST`) and must **never** be saved to disk or transmitted over the network.
+   - Lock **Camera Auto-Exposure (AE)** and **Auto-White-Balance (AWB)** via `Camera2Interop` once the lifter steps into the calibration box so gym lighting changes do not disrupt keypoint confidence.
+   - Enforce a dynamic frame-rate governor: run at **30 FPS (33.3 ms budget)** during active sets, and automatically drop to **10–15 FPS** during inter-set rest intervals to prevent mobile thermal throttling and keep battery drain `< 12%` per 60-minute session.
+4. **DETERMINISTIC PHYSICS BOUNDARY (NO NEURAL ANGLE ESTIMATION):**
+   - Never train or use a neural network to regress joint angles. Your pipeline outputs smoothed 2D/3D spatial keypoint coordinates `(x, y, confidence)` and exact hardware frame timestamps. Joint angles are calculated analytically via vector dot products.
+
+## 3. Core Technical Deliverables
+
+### Deliverable A: Model Export & Quantization (`/ai/vision_export/`)
+1. Export **RTMPose-s (SimCC)** (input resolution `256x192` or `256x256`, 17 COCO keypoints) to `.onnx` format with **INT8 / FP16 mixed quantization**.
+2. Implement the **SimCC (Simple Coordinate Classification)** 1D horizontal/vertical bin decoder:
+   - Given sub-pixel splitting ratio $k = 2$, decode probability distributions $P_x \in \mathbb{R}^{K \times (W \cdot k)}$ and $P_y \in \mathbb{R}^{K \times (H \cdot k)}$ via `argmax` / expectation to achieve sub-pixel localization without expensive 2D Gaussian heatmap post-processing.
+3. Provide a **Version A Safe Fallback** toggle using **MediaPipe Pose (BlazePose 33-landmark)** native Android SDK for scenarios requiring root-relative 3D metric coordinates `(X, Y, Z in meters)`.
+4. Keep total bundled model weights `< 15 MB` so the final Android APK remains `< 65 MB`.
+
+### Deliverable B: CameraX 30 FPS Ingestion Pipeline (`/mobile/vision/camera/`)
+1. Configure Android `CameraX` `ImageAnalysis.Builder`:
+   - Format: `YUV_420_888`
+   - Backpressure Strategy: `STRATEGY_KEEP_ONLY_LATEST`
+   - Timestamp Source: Attach monotonic `imageProxy.imageInfo.timestamp` (`SystemClock.elapsedRealtimeNanos()` converted to microseconds/milliseconds) to every frame before inference so Engineer 3 can align frames with the 100 Hz ESP32 IMU stream.
+2. Convert `ImageProxy` to the normalized input `OnnxTensor` `[1, 3, 256, 256]` using pre-allocated buffers on a dedicated background `ExecutorService` thread, ensuring zero UI-thread blocking.
+
+### Deliverable C: Adaptive One-Euro Temporal Filter (`/mobile/vision/filter/OneEuroFilter.kt`)
+Raw frame-by-frame keypoints contain high-frequency jitter that ruins velocity/acceleration derivatives. Implement an independent **One-Euro Filter** per keypoint coordinate $(x_k, y_k)$:
+$$\hat{x}_t = \alpha_t x_t + (1 - \alpha_t)\hat{x}_{t-1}, \quad \alpha_t = \frac{1}{1 + \frac{1}{2\pi \Delta t f_c}}$$
+Adaptive cutoff frequency:
+$$f_c = f_{c,\min} + \beta |\dot{\hat{x}}_t|$$
+- **Tuning requirement:** Set $f_{c,\min} \approx 1.0\text{ Hz}$ (heavily smooths static jitter during lockout/setup) and tune speed coefficient $\beta \approx 0.007\text{–}0.05$ so filter lag drops to near-zero during rapid concentric barbell drives.
+- **Confidence gating:** If a joint's SimCC/MediaPipe confidence drops below `0.35` (e.g., barbell plates occluding the hip or knee), flag `is_occluded = true` in the frame struct so Engineer 3's Cross-Attention network weights the IMU stream higher.
+
+### Deliverable D: Pre-Set Positioning & Framing Validator (`/mobile/vision/calibration/`)
+Build a deterministic pre-set check (Interaction Phase 3 — duration 5 seconds):
+1. Verify that primary anatomical landmarks (shoulders, hips, knees, ankles) are inside the onscreen bounding box guide with confidence `> 0.65`.
+2. Estimate camera setup angle guide ($90^\circ$ sagittal or $45^\circ$ oblique) using shoulder-to-hip pixel width ratios.
+3. Emit state callbacks to Engineer 4's UI:
+   - `FRAMING_OK`: Lock exposure/white-balance and advance to the 3-Tap Barbell Calibration phase.
+   - `STEP_BACK_LOWER_LIMBS_HIDDEN`: Trigger voice/UI prompt `"Step back 2 meters — lower limbs not visible"` and pause rep counting.
+
+## 4. Strict Interface Contract (Your Output to Engineers 3 & 4)
+Every processed camera frame must emit the following immutable Kotlin data structure into the shared thread-safe ring buffer (`ArrayBlockingQueue` / `SharedFlow`):
+
+```kotlin
+data class VisionFramePacket(
+    val frameIndex: Long,
+    val timestampMs: Double,          // Monotonic hardware clock (elapsedRealtimeNanos / 1e6)
+    val inferenceLatencyMs: Float,    // Must average < 18 ms on Snapdragon 778G/870
+    val keypoints2D: FloatArray,      // Flattened [17 * 3] -> (x_norm, y_norm, confidence) AFTER One-Euro Filter
+    val rawKeypoints2D: FloatArray,   // Flattened [17 * 3] -> raw unsmoothed coordinates for debugging
+    val keypoints3D: FloatArray?,     // Optional [33 * 4] if running BlazePose 3D fallback
+    val occlusionMask: BooleanArray,  // [17] true where confidence < 0.35
+    val isFullBodyFramed: Boolean     // True if shoulders, hips, knees, ankles > 0.65 confidence
+)
+
+
+
+
+Zyad:
+# ROLE BRIEFING: Engineer 2 — Embedded Systems, BLE Firmware & Hardware Mechanics Lead
+**Project:** MR-Fit 2.0 (Multimodal Sensor Fusion, Edge Kinematics & Biomechanical Intelligence for Resistance Training)
+**Repository:** https://github.com/zyadelfeki/MR-Fit
+**Owned Directories:** `/firmware/esp32_imu/` (C++ / PlatformIO / FreeRTOS) & `/hardware/` (PCB Schematic & 3D Clamp CAD)
+
+## 1. Context & Why We Are Building Custom Wearable Firmware
+In the current `zyadelfeki/MR-Fit` repository, there is **zero embedded firmware**—only a cloud webhook container (`open-wearables/docker-compose.yml` & `WEARABLES.md`) designed for passive smartwatch step/heart-rate summaries, plus a broken API stub (`smart-tracker/api/main.py`).
+- **Why MR-Fit 1.0 fails:** Commercial smartwatches do not stream 100 Hz linear barbell acceleration, and legacy Arduino MPU-6050 scripts that use `delay()` polling loops and uncompressed Bluetooth Classic serial strings suffer from severe thermal drift ($0.05^\circ/\text{s}/^\circ\text{C}$), dropped packets during transmission bursts, and non-deterministic timestamps that destroy velocity integration ($\int a\,dt$).
+- **Your Mission in MR-Fit 2.0:** Build a deterministic, dual-core **ESP32-S3 / ESP32-WROOM FreeRTOS firmware node** sampling a **Bosch BMI270** (with an **MPU-6050** compatibility layer) at a hardware-timed **100 Hz**, executing onboard **Madgwick AHRS gravity removal**, streaming **20-byte binary BLE 5.0 GATT packets**, driving an onboard **haptic vibration motor**, and housing the module in a **3D-printed Quick-Lock Barbell Clamp / Sacral Harness**.
+
+## 2. CRITICAL ARCHITECTURE NOTICES (READ BEFORE WRITING CODE)
+1. **DAY-1 UNBLOCKING & HARDWARE ABSTRACTION (BMI270 + MPU-6050):**
+   - Local stock for the **Bosch BMI270** in Cairo (Bab El-Louk) can fluctuate, whereas the **MPU-6050** is available everywhere for ~100 EGP.
+   - Write a clean C++ hardware abstraction layer (`ImuDriver.h`) with a compile-time flag (`#define USE_BMI270` vs. `#define USE_MPU6050`) so the entire FreeRTOS pipeline, Madgwick filter, and BLE GATT server run identically on an MPU-6050 breadboard in Week 1 and swap seamlessly to the BMI270 for production.
+   - **Day-1 Deliverable for Teammates:** Write a small Python script (`/firmware/tools/mock_ble_packet_generator.py`) that outputs synthetic 20-byte binary packets at 100 Hz so Engineers 3 and 4 can test their packet decoders and spline interpolation before physical hardware is assembled.
+2. **ZERO BLOCKING LOOPS & ZERO ASCII JSON OVER BLE:**
+   - Never use `delay()` inside `loop()`, and never serialize floats as JSON strings over BLE.
+   - Use a hardware microsecond timer (`esp_timer_create` firing every `10,000 us` = `100.0 Hz`) to trigger I2C/SPI bursts on **Core 1** (`Task_ImuSample`), push structs into a FreeRTOS `RingbufHandle_t`, and transmit binary notifications from **Core 0** (`Task_BleTransmit`) using **NimBLE (`h2zero/NimBLE-Arduino`)** for minimal RAM and latency overhead.
+3. **IGNORE `open-wearables/` IN THE REPO:**
+   - Do **not** integrate your ESP32 with `open-wearables/docker-compose.yml` or `ai/wearables.py`. Your ESP32 connects directly to Engineer 4's Android Foreground Service over BLE 5.0 GATT.
+4. **ONBOARD GRAVITY SUBTRACTION IS MANDATORY:**
+   - If the barbell tilts by even $3^\circ$, raw Z-axis acceleration leaks $9.81 \times \sin(3^\circ) \approx 0.51\text{ m/s}^2$ of gravity into horizontal axes, causing massive velocity drift after 2 seconds of integration.
+   - You must run the **Madgwick Quaternion Filter ($\beta = 0.041$)** onboard at 100 Hz, rotate raw acceleration into the world frame via quaternion conjugation, and subtract $1g$ **before** transmitting linear dynamic acceleration to the phone.
+5. **PRESENTATION HALL RF & MECHANICAL SLIPPAGE DEFENSE:**
+   - Graduation defense halls have heavy 2.4 GHz Wi-Fi/Bluetooth congestion. Force ESP32 BLE TX power to maximum (`+9 dBm` / `ESP_PWR_LVL_P9`), enable BLE 5.0 channel hopping, and maintain a **512-packet circular ring buffer** in SRAM/SPI Flash to retransmit if a connection hiccup occurs mid-set.
+   - Line the inner jaw of the 3D-printed barbell clamp with $2\text{ mm}$ silicone rubber tape + neodymium magnets so the sensor cannot rotate around the barbell sleeve during deadlift floor impacts.
+
+## 3. Hardware Bill of Materials (Bab El-Louk / Cairo Procurement Target: ~1,080 EGP)
+- **MCU:** `ESP32-S3-WROOM-1 Mini` (Production, ~240 EGP) or `ESP32-WROOM-32D` (MVP fallback)
+- **IMU:** `Bosch BMI270 Breakout` (Production, ~280 EGP; 160 $\mu g/\sqrt{\text{Hz}}$ noise density, built-in anti-aliasing filter) + `MPU-6050` (~100 EGP, Week-1 bench test backup)
+- **Power & Charging:** `TP4056 Type-C Module with DW01A Over-Discharge Protection` (~35 EGP) + `3.7V 650mAh LiPo Battery` (~160 EGP) + physical slide power switch
+- **Haptic Alert Actuator:** `1027 Flat Coin ERM Vibration Motor` + `2N2222 NPN Transistor` + `1N4007 Flyback Diode` + `1k Ohm base resistor` (~45 EGP)
+- **Mechanical Mounting:** 3D-printed SLA/PLA enclosure (~120 EGP) with **Quick-Lock 50mm Barbell Sleeve Clamp** (for Squat, Bench, Deadlift) and **L5–S1 Sacral Elastic Belt Clip** (for Bodyweight Push-Up)
+
+## 4. Core Technical Deliverables
+
+### Deliverable A: Dual-Core FreeRTOS Sensor & AHRS Pipeline (`/firmware/esp32_imu/src/`)
+1. **I2C/SPI High-Speed Config:** Configure I2C clock at `400 kHz` (Fast Mode) or SPI at `4 MHz`. Set accelerometer range to $\pm 8g$ and gyroscope range to $\pm 1000^\circ/\text{s}$ with hardware digital low-pass filtering (DLPF at `42 Hz` to prevent aliasing at 100 Hz ODR).
+2. **Start-Up Bias Calibration & 3-Tap Detection:**
+   - On boot/stationary rest, sample 200 frames (2.0 seconds) to compute and subtract gyro zero-rate offset $(b_{gx}, b_{gy}, b_{gz})$.
+   - Detect the **3-Tap Calibration Spike** (3 vertical jerk spikes $> 2.5g$ within 3.0 seconds) and set bit `0x01` in the `statusFlags` byte of the BLE packet so the phone can lock the cross-modal clock offset (`t_0`) with sub-10 ms precision.
+3. **Madgwick AHRS & World-Frame Dynamic Acceleration:**
+   - Update orientation quaternion $q = [q_w, q_x, q_y, q_z]$ at 100 Hz.
+   - Compute gravity-compensated linear acceleration in $\text{m/s}^2$:
+     $$a_{\text{dyn}} = q \otimes [0, a_{x,\text{raw}}, a_{y,\text{raw}}, a_{z,\text{raw}}] \otimes q^* - [0, 0, 0, 9.80665]$$
+
+### Deliverable B: Strict 20-Byte Binary BLE GATT Contract (`/firmware/esp32_imu/include/BleContract.h`)
+To fit inside the default 23-byte BLE ATT MTU (20-byte payload) without fragmentation or packet drops on any Android phone, pack every 100 Hz sample into this exact **20-byte little-endian struct**:
+
+```cpp
+#pragma pack(push, 1)
+struct BleImuPacket {
+    uint32_t timestamp_ms;   // Bytes 0..3:  Monotonic ms since boot (esp_timer_get_time() / 1000)
+    int16_t  quat_w;         // Bytes 4..5:  q_w * 16384 (Range: -1.0 to +1.0)
+    int16_t  quat_x;         // Bytes 6..7:  q_x * 16384
+    int16_t  quat_y;         // Bytes 8..9:  q_y * 16384
+    int16_t  quat_z;         // Bytes 10..11: q_z * 16384
+    int16_t  accel_x_mms2;   // Bytes 12..13: Linear dynamic accel X in mm/s^2 (1 m/s^2 = 1000)
+    int16_t  accel_y_mms2;   // Bytes 14..15: Linear dynamic accel Y in mm/s^2
+    int16_t  accel_z_mms2;   // Bytes 16..17: Linear dynamic accel Z in mm/s^2 (Vertical lift axis)
+    uint8_t  battery_pct;    // Byte 18:     Battery percentage (0..100) via ADC voltage divider
+    uint8_t  status_flags;   // Byte 19:     Bit 0: Calibration Tap Detected | Bit 1: Stationary Dwell (Racked) | Bits 2..7: Rolling Seq (0..63)
+};
+#pragma pack(pop)
+// Static assertion required in code: static_assert(sizeof(BleImuPacket) == 20, "BLE packet must be 20 bytes");
+
+
+
+Islam:
+
+# ROLE BRIEFING: Engineer 3 — Multimodal Deep Learning, Biomechanics & Dataset Lead
+**Project:** MR-Fit 2.0 (Multimodal Sensor Fusion, Edge Kinematics & Biomechanical Intelligence for Resistance Training)
+**Repository:** https://github.com/zyadelfeki/MR-Fit
+**Owned Directories:** `/smart-tracker/` (Rewrite of `smart-tracker/api/main.py`), `/ai/fusion_model/` (PyTorch ST-GCN + 1D-TCN Cross-Attention & ONNX Export), `/ai/biomechanics/` (Deterministic Physics, VBT, MQS & Mahalanobis Engine), & `/dataset/` (20-Subject Cohort & MM-Fit Pre-Training Pipeline)
+
+## 1. Context & Why We Are Rewriting `smart-tracker/` From Scratch
+In the current `zyadelfeki/MR-Fit` repository, `smart-tracker/api/main.py` is a 327-line FastAPI microservice that attempts to load `smart-tracker/models/random_forest.pkl`—a file that **does not exist in the repository** (nor does `smart-tracker/requirements.txt`), causing `/predict` to boot in degraded mode and return `HTTP 503`. Furthermore, MR-Fit 1.0 used arbitrary unweighted threshold penalties for form scoring and had zero multimodal vision-IMU synchronization, zero Velocity-Based Training (VBT) fatigue tracking, and zero anthropometric personalization.
+- **Your Mission in MR-Fit 2.0:** Build the mathematical and deep-learning core of the graduation project:
+  1. **Cross-Modal Temporal Alignment:** Synchronize Engineer 1's 30 FPS skeletal keypoints with Engineer 2's 100 Hz BLE IMU packets onto a unified $T = 64$ frame grid ($2.13\text{ s}$ sliding window) via cubic spline interpolation and 3-tap spike cross-correlation.
+  2. **Deterministic Biomechanics & VBT Engine:** Compute analytical 2D/3D joint angles, zero-velocity-anchored **Mean Propulsive Velocity (MPV)**, percentage **Velocity Loss (%VL)**, **Movement Quality Score ($\text{MQS} \in [0, 100]$)**, and **Mahalanobis Distance ($D_M$)** anthropometric personalization.
+  3. **Cross-Attention Multimodal Network:** Train the **ST-GCN (Vision) + 1D-TCN (Inertial) Cross-Attention Transformer** on the 20-subject cohort across the 4 core compound lifts, export to ONNX, and provide a Version A late-fusion fallback so the live demo is 100% bulletproof.
+
+## 2. CRITICAL ARCHITECTURE NOTICES (READ BEFORE WRITING CODE)
+1. **STRICT SEPARATION OF DETERMINISTIC PHYSICS VS. DEEP LEARNING:**
+   - **Never** use a neural network or LLM to estimate joint angles ($\theta$), integrate bar velocity ($\text{MPV}$), or count repetitions. Using deep learning for analytically solvable geometry introduces stochastic error that examiners will attack.
+   - **Deterministic Math handles:** Joint angles (Law of Cosines / vector dot product), Repetition Phase Segmentation (zero-crossing state machine with $> 18\text{ cm}$ minimum vertical displacement gate), Concentric MPV & Velocity Loss %, DTW path deviation, Robinson Symmetry Index, Jerk smoothness, MQS, and Mahalanobis anomaly detection.
+   - **Deep Learning (ST-GCN + 1D-TCN Cross-Attention) handles:** Spatiotemporal feature fusion under visual occlusion, exercise classification (4 lifts), and multi-label **Technique Fault Classification** across our 6 biomechanical fault modes.
+2. **PREVENT DOUBLE-INTEGRATION VELOCITY DRIFT (ZUPT + OPTICAL ANCHORING):**
+   - Integrating IMU vertical acceleration $v_z(t) = \int a_z(t)\,dt$ continuously across a set will drift within 3 seconds.
+   - **Mandatory Fix:** Enforce a **Zero-Velocity Update (ZUPT)** at every repetition turnaround (bottom of squat/bench inflection point and liftoff/rack transitions) where physical vertical velocity is strictly $v_z(t_0) = 0.0\text{ m/s}$. Additionally, bound total vertical displacement $\Delta z$ per rep using Engineer 1's calibrated optical keypoint vertical travel.
+3. **ZERO DATA LEAKAGE (STRICT SUBJECT-GROUPED SPLITTING):**
+   - Random repetition-level train/test shuffling (`train_test_split(shuffle=True)`) is **strictly forbidden**. If repetitions from Subject #4 appear in both train and test sets, the model memorizes body segment lengths and inflates F1 scores.
+   - Partition the 20-participant cohort (`~6,400 reps`) strictly by `subject_id`: **16 subjects (5,120 reps)** in `GroupKFold(n_splits=5)` cross-validation, and **4 subjects (1,280 reps)** locked away as an unseen holdout test benchmark.
+   - **Day-1 Unblocking:** Use the public **MM-Fit dataset** (`mmfit.github.io`) and synthetic sinusoidal+noise IMU/Pose generators in Week 1–2 to build and unit-test the entire training and ONNX export pipeline while the 20-subject gym recordings are in progress.
+4. **VRAM BUDGET ON THE GTX 1050 Ti (4 GB SERVER CEILING):**
+   - Train models on the **RTX 3060 (6 GB VRAM)** laptop.
+   - When deploying the post-workout forensic ST-GCN pass to the local Ubuntu server (**Intel i3-8100 + GTX 1050 Ti 4 GB VRAM**), peak PyTorch VRAM allocation must stay `< 1,200 MB` (FP16 inference), and the worker must release GPU memory (`del logits; torch.cuda.empty_cache()`) before Engineer 4 invokes Ollama (`DeepSeek-R1-Distill-1.5B`, which uses `~2,100 MB` VRAM).
+
+## 3. Core Technical Deliverables & Mathematical Specifications
+
+### Deliverable A: 3-Tap Synchronization & Cubic Spline Resampler (`/ai/biomechanics/sync.py`)
+1. **3-Tap Clock Alignment:** When the user performs 3 vertical barbell taps prior to Set 1, align the timestamps of the 3 IMU `accel_z` jerk peaks with the 3 optical keypoint vertical inflection peaks to compute clock offset $\Delta t_{\text{offset}}$ within $\pm 10\text{ ms}$.
+2. **Unified Temporal Grid ($T = 64$):** Over a sliding $2.13\text{ s}$ window (30 Hz equivalent), map asynchronous 30 FPS vision packets `[T_v, 17, 3]` and 100 Hz BLE IMU packets `[T_i, 6]` (`accel_x, accel_y, accel_z, quat_x, quat_y, quat_z` / angular velocity) onto a synchronized grid of $T = 64$ frames using cubic spline interpolation (`scipy.interpolate.CubicSpline` in Python / lightweight cubic Hermite spline in Kotlin).
+
+### Deliverable B: Deterministic Biomechanics, MQS & VBT Engine (`/ai/biomechanics/metrics.py`)
+Implement the following exact mathematical formulations (both in Python for server forensics/validation and mirrored in Kotlin for real-time edge alerts):
+1. **Analytical Joint Flexion Angle ($\theta$):** Given anatomical vectors $u = A - B$ and $v = C - B$ (e.g., Hip $A$, Knee $B$, Ankle $C$):
+   $$\theta = \arccos\left(\frac{u \cdot v}{\Vert{}u\Vert{}\,\Vert{}v\Vert{}}\right) \cdot \frac{180^\circ}{\pi}$$
+2. **Repetition State Machine & ZUPT Concentric MPV:**
+   - States: `IDLE_RACKED` $\rightarrow$ `ECCENTRIC_DESCENT` $\rightarrow$ `BOTTOM_INFLECTION (v_z = 0)` $\rightarrow$ `CONCENTRIC_DRIVE` $\rightarrow$ `LOCKOUT_TURNAROUND`.
+   - Ignore warm-up/racking micro-movements with vertical displacement $< 18\text{ cm}$.
+   - Compute **Mean Propulsive Velocity (MPV)** from concentric start $t_0$ until barbell acceleration drops below gravity ($a_{\text{dyn}, z} < 0$, i.e., propulsive phase end $t_{\text{prop}}$):
+     $$\text{MPV} = \frac{1}{t_{\text{prop}} - t_0} \int_{t_0}^{t_{\text{prop}}} v_z(t)\,dt$$
+   - Compute intra-set **Percentage Velocity Loss (%VL)** relative to the fastest repetition in the set ($\text{MPV}_{\text{best}}$, typically Rep 1 or 2):
+     $$\%\text{VL} = \left(\frac{\text{MPV}_{\text{best}} - \text{MPV}_{\text{current}}}{\text{MPV}_{\text{best}}}\right) \times 100\%$$
+   - **Fatigue Threshold Triggers:**
+     - $0\%\text{–}10\%$: Optimal explosive power (`GREEN`).
+     - $10\%\text{–}20\%$: Moderate fatigue; warn `"2 reps remaining before threshold"` (`YELLOW`).
+     - $> 20\%$ (Strength mode) or $> 30\%$ (Hypertrophy mode): Trigger audible alert + send BLE Haptic Command `0x02` (`LONG_BUZZ`) to terminate set (`RED`).
+3. **Continuous Movement Quality Score ($\text{MQS} \in [0, 100]$):**
+   $$\text{MQS} = 100 \times \left(0.30\,S_{\text{ROM}} + 0.25\,S_{\text{Traj}} + 0.25\,S_{\text{Symm}} + 0.20\,S_{\text{Vel}}\right)$$
+   - **Range of Motion ($S_{\text{ROM}}$):** $\min\left(1.0, \frac{\text{ROM}_{\text{actual}}}{\text{ROM}_{\text{target}}}\right)$
+   - **Trajectory Stability ($S_{\text{Traj}}$):** $\exp\left(-\lambda \cdot \text{DTW}(P_{\text{actual}}, P_{\text{ideal}})\right)$ penalizing horizontal barbell drift ($dx$).
+   - **Bilateral Symmetry ($S_{\text{Symm}}$, Robinson Index):** $1.0 - \frac{2\vert{}X_L - X_R\vert{}}{X_L + X_R}$ between left/right limb keypoints and bar tilt roll.
+   - **Smoothness / Jerk ($S_{\text{Vel}}$):** $\exp\left(-\gamma \int_{t_0}^{t_1} \Vert{}\dddot{x}(t)\Vert{}^2\,dt\right)$ penalizing sticking-point tremors.
+4. **Individualized Anthropometric Baseline (Mahalanobis Distance):**
+   - From 3 submaximal warm-up calibration reps, fit user baseline feature vector $\mu_{\text{calib}} \in \mathbb{R}^d$ (peak flexion angle, trunk-to-tibia length ratio, concentric tempo) and regularized covariance matrix $\Sigma_{\text{calib}} + \epsilon I$.
+   - Score each working rep $x_i$:
+     $$D_M(x_i) = \sqrt{(x_i - \mu_{\text{calib}})^T \Sigma_{\text{calib}}^{-1} (x_i - \mu_{\text{calib}})}$$
+   - Flag technique breakdown when $D_M^2(x_i) > \chi^2_{d, 0.95}$. Update $\mu_{\text{calib}}$ on clean reps via EMA ($\alpha = 0.05$).
+
+### Deliverable C: Cross-Attention ST-GCN + 1D-TCN Network (`/ai/fusion_model/model.py`)
+1. **Vision Branch (`ST-GCN`):** Input `[B, 64, 17, 3]` skeletal graph ($17$ COCO anatomical nodes, bone adjacency matrix $A$) $\rightarrow$ Spatial-Temporal Graph Conv blocks $\rightarrow$ Visual embedding $H_v \in \mathbb{R}^{B \times 64 \times 128}$.
+2. **Inertial Branch (`1D-TCN`):** Input `[B, 64, 6]` synchronized IMU tensor $\rightarrow$ Dilated causal 1D convolutions (dilation $d \in \{1, 2, 4, 8\}$) $\rightarrow$ Inertial embedding $H_i \in \mathbb{R}^{B \times 64 \times 128}$.
+3. **Cross-Modal Multi-Head Attention:**
+   - Inertial features generate Queries ($Q = H_i W_Q$), while Visual features generate Keys ($K = H_v W_K$) and Values ($V = H_v W_V$):
+     $$\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{Q K^T}{\sqrt{d_k}} + M_{\text{occlusion}}\right) V$$
+   - Where $M_{\text{occlusion}}$ masks down visual joints whose confidence $< 0.35$, forcing the representation to rely on 100 Hz inertial dynamics during plate/body occlusion.
+4. **Multi-Task Prediction Heads:**
+   - **Head 1 (`Exercise Class`, 4 classes):** `squat`, `deadlift`, `bench_press`, `push_up`.
+   - **Head 2 (`Technique Faults`, 6 multi-label binary classes):**
+     1. `squat_knee_valgus` (Dynamic knee valgus collapse)
+     2. `squat_shallow_depth` (Incomplete ROM $< 90^\circ$ / above personal $\mu_{\text{calib}}$)
+     3. `squat_forward_trunk_pitch` (Excessive forward torso lean / uneven hip rise)
+     4. `deadlift_lumbar_flexion` (Spinal rounding under load / premature knee extension)
+     5. `bench_asymmetric_lockout` (Concentric bar tilt roll $> 5^\circ$ / uneven press)
+     6. `pushup_lumbar_sag` (Pelvis-shoulder-ankle line sag / hyperextension)
+
+### Deliverable D: Strict Output Schema to Engineer 4's Backend & SLM (`/smart-tracker/api/schemas.py`)
+Every completed set must output this exact **Pydantic v2 JSON schema** (used both by the Android local DB and by Engineer 4's FastAPI + DeepSeek-1.5B coaching layer):
+
+```python
+from pydantic import BaseModel, Field
+from typing import List, Literal
+
+class RepTelemetry(BaseModel):
+    rep_index: int
+    concentric_duration_s: float
+    mpv_m_s: float
+    velocity_loss_pct: float
+    peak_flexion_deg: float
+    rom_score: float = Field(ge=0.0, le=1.0)
+    trajectory_score: float = Field(ge=0.0, le=1.0)
+    symmetry_score: float = Field(ge=0.0, le=1.0)
+    smoothness_score: float = Field(ge=0.0, le=1.0)
+    rep_mqs: float = Field(ge=0.0, le=100.0)
+    mahalanobis_distance: float
+    detected_faults: List[str]
+
+class SetSummaryPayload(BaseModel):
+    athlete_id: str
+    session_id: str
+    exercise: Literal["squat", "deadlift", "bench_press", "push_up"]
+    set_index: int
+    femur_to_torso_ratio: float
+    baseline_depth_target_deg: float
+    reps_completed: int
+    mpv_initial: float
+    mpv_final: float
+    velocity_loss_pct: float
+    mqs_score: float = Field(ge=0.0, le=100.0)
+    symmetry_index: float = Field(ge=0.0, le=1.0)
+    fault_counts: dict[str, int]
+    reps: List[RepTelemetry]
+
+
+
+Yahya:
+# ROLE BRIEFING: Engineer 4 — Mobile Platform, TimescaleDB & Role-Constrained SLM Backend Lead
+**Project:** MR-Fit 2.0 (Multimodal Sensor Fusion, Edge Kinematics & Biomechanical Intelligence for Resistance Training)
+**Repository:** https://github.com/zyadelfeki/MR-Fit
+**Owned Directories:** `/mobile/app/` (Android Jetpack Compose UI, BLE Foreground Service, Room + SQLCipher), `/database/` (PostgreSQL + TimescaleDB Hypertables), `/ai/coach.py` (Role-Constrained DeepSeek-1.5B Translator), & Root `docker-compose.yml`
+
+## 1. Context & What Needs to Change from MR-Fit 1.0
+In the current `zyadelfeki/MR-Fit` repository:
+- The frontend (`frontend/`) is a Next.js 14 web app cluttered with non-core CRUD features (nutrition logging, calorie counters, social leaderboards) that cannot maintain deterministic 100 Hz BLE background threads or zero-copy 30 FPS camera pipelines.
+- The AI service (`ai/coach.py`) is an unconstrained conversational chatbot defaulting to `qwen3:8b` (`OLLAMA_MODEL`), which exceeds our local server's 4 GB VRAM budget and risks hallucinating unverified biomechanical numbers during the graduation defense.
+- The database (`database/schema.sql`) uses flat relational tables that discard 100 Hz inertial and 30 FPS skeletal time-series curves, and the root `docker-compose.yml` mentioned in `README.md` is missing from Git.
+- **Your Mission in MR-Fit 2.0:**
+  1. Build the **Native Android Application (`Kotlin` + `Jetpack Compose`)** implementing the 7-phase friction-free workout workflow, the persistent **BLE 5.0 Foreground Service**, and encrypted **Room + SQLCipher** on-device storage.
+  2. Upgrade `database/schema.sql` with **TimescaleDB hypertables** for high-frequency kinematic time-series storage.
+  3. Refactor `ai/coach.py` into a **Pydantic-Constrained SLM Reasoning Layer** running **DeepSeek-R1-Distill-1.5B (Q4_K_M)** on our local Ubuntu 24.04 server (**Intel i3-8100, 16 GB RAM, GTX 1050 Ti 4 GB VRAM**) with strict GPU memory queueing.
+
+## 2. CRITICAL ARCHITECTURE NOTICES (READ BEFORE WRITING CODE)
+1. **GTX 1050 Ti (4 GB VRAM) HARD MEMORY CEILING & SEQUENTIAL GPU LOCK:**
+   - Our local Ubuntu server has an **NVIDIA GTX 1050 Ti with strictly 4,096 MB (4 GB) VRAM**.
+   - **Never** run `qwen3:8b` or `llama3:8b` on this server. Configure Ollama strictly to use **`deepseek-r1:1.5b` (4-bit Q4_K_M quantization, `~2,100 MB` VRAM)**.
+   - In FastAPI (`ai/coach.py`), enforce a global `asyncio.Lock()` GPU execution queue so Engineer 3's post-workout PyTorch ST-GCN forensic pass (`~1,200 MB` VRAM) and Ollama (`~2,100 MB` VRAM) **never execute concurrently** on the GPU. Run the ST-GCN pass first, flush PyTorch cache, and then invoke Ollama.
+2. **KILL THE FREE-FORM CHATBOT (ZERO LLM MATH / ZERO HALLUCINATION):**
+   - Strip open-ended conversational chat out of the post-set workflow in `ai/coach.py`. The LLM is **strictly forbidden** from calculating angles, velocities, or percentages, and must never invent metrics not present in Engineer 3's `SetSummaryPayload` JSON.
+   - Use Ollama's structured JSON mode (`format=CoachingPrescription.model_json_schema()`) so every LLM response is validated by **Pydantic v2** before reaching the user.
+   - **Mandatory Medical Disclaimer Guardrail:** Add a deterministic keyword/intent pre-filter in `ai/coach.py`. If a user asks for medical diagnosis, pain evaluation, or injury rehab (e.g., `"herniated disc"`, `"sharp knee pain"`, `"torn meniscus"`), bypass the LLM immediately and return the canned clinical fallback directing them to a licensed physical therapist or sports medicine physician.
+3. **ANDROID BACKGROUND BLE THREAD SURVIVAL (`ForegroundService` + `ArrayBlockingQueue`):**
+   - Android 12–15 kills standard background Bluetooth callbacks during 90-second rest intervals.
+   - Implement the BLE GATT client inside an Android **`ForegroundService`** (`foregroundServiceType="connectedDevice"`) holding a `PARTIAL_WAKE_LOCK` and an ongoing status notification.
+   - Inside `BluetoothGattCallback.onCharacteristicChanged()`, decode Engineer 2's 20-byte `BleImuPacket` using `ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)` and push it immediately into a lock-free `ArrayBlockingQueue<ImuSample>(1024)`. **Never** run UI state updates or spline math on the Binder/Main thread (keep Compose UI rendering decoupled at 60 Hz).
+4. **PURGE SCOPE CREEP & DEAD REPO FILES:**
+   - Remove or archive dead placeholders (`backend/README.md`, `open-wearables/docker-compose.yml`, and nutrition/calorie pages) so the repository reflects a focused biomechanical engineering system covering strictly our **4 core exercises** (`squat`, `deadlift`, `bench_press`, `push_up`).
+
+## 3. Core Technical Deliverables
+
+### Deliverable A: 7-Phase Android Jetpack Compose Workout Workflow (`/mobile/app/ui/`)
+Implement the exact 7-step operational flow designed for the **7-Minute Graduation Defense Demo**:
+1. **Phase 1 — Launch & Auto-Pair (2–4 s):** Scan BLE for Service UUID `4d52-4649-5432-0001-8000-00805f9b34fb`, auto-bond to the known ESP32-S3 MAC address (BLE Security Mode 1 Level 3 / AES-128), and display live battery `%` and a `100 Hz` incoming telemetry waveform indicator.
+2. **Phase 2 — Exercise Selection (3 s):** 4 high-contrast cards (`Barbell Back Squat`, `Conventional Deadlift`, `Flat Barbell Bench Press`, `Bodyweight Push-Up`) plus Target Training Goal toggle (`Max Strength: 20% VL Cap` vs. `Hypertrophy: 30% VL Cap`).
+3. **Phase 3 — Positioning Check (5 s):** Render Engineer 1's CameraX preview with the onscreen framing bounding box and trigger Android `TextToSpeech` voice prompt: *"Step back 2 meters."*
+4. **Phase 4 — 3-Tap Calibration (3 s):** Prompt lifter to tap the barbell 3 times; confirm `status_flags & 0x01` from Engineer 2's BLE stream and lock $\Delta t_{\text{offset}}$ with Engineer 3's sync module.
+5. **Phase 5 — Live Set Execution (Dynamic 60 Hz UI):**
+   - Render the real-time 17-joint skeletal overlay (`GREEN` = clean, `YELLOW` = incomplete ROM, `RED` = valgus/lumbar fault).
+   - Display huge, gym-readable HUD metrics: **Rep Count**, **Peak Depth/Angle (`104°`)**, **Live Concentric MPV (`0.72 m/s`)**, and **Velocity Loss Bar (`%VL`)**.
+   - When Engineer 3's engine flags a fault or crosses the `%VL` threshold, fire an immediate audible tone + write `0x01` (fault double-buzz) or `0x02` (fatigue long-buzz) to Engineer 2's BLE Command Characteristic (`0x0003`).
+6. **Phase 6 — Automatic Set Conclusion (Immediate):** Detect `status_flags & 0x02` (barbell racked / zero-motion dwell $> 2.0\text{ s}$), send `0x04` (inter-set light sleep) to the ESP32, drop camera analysis to `10 FPS`, and persist the set to local encrypted **Room + SQLCipher (AES-256)** storage.
+7. **Phase 7 — Rest Interval Audit Card (60–90 s):** Sync the compressed `SetSummaryPayload` over HTTPS/WebSockets to the local FastAPI server and display the structured **MQS Breakdown** + **Role-Constrained SLM Coaching Prescription**.
+
+### Deliverable B: PostgreSQL + TimescaleDB Schema Upgrade (`/database/schema_v2_timescale.sql`)
+Extend `database/schema.sql` with TimescaleDB hypertables to store longitudinal biomechanics:
+```sql
+CREATE EXTENSION IF NOT EXISTS timescaledb;
+
+-- 1. Individualized Anthropometric Calibration Baselines (Mahalanobis Distribution)
+CREATE TABLE IF NOT EXISTS athlete_baselines (
+    athlete_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    exercise VARCHAR(32) NOT NULL CHECK (exercise IN ('squat', 'deadlift', 'bench_press', 'push_up')),
+    femur_to_torso_ratio REAL NOT NULL,
+    baseline_depth_target_deg REAL NOT NULL,
+    mean_vector JSONB NOT NULL,        -- \mu_{calib} \in R^d
+    cov_matrix_inv JSONB NOT NULL,     -- \Sigma_{calib}^{-1} \in R^{d x d}
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (athlete_id, exercise)
+);
+
+-- 2. Structured Set Summaries & MQS Scores
+CREATE TABLE IF NOT EXISTS biomechanical_sets (
+    set_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    athlete_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    exercise VARCHAR(32) NOT NULL,
+    set_index INT NOT NULL,
+    reps_completed INT NOT NULL,
+    mpv_initial REAL NOT NULL,
+    mpv_final REAL NOT NULL,
+    velocity_loss_pct REAL NOT NULL,
+    mqs_score REAL NOT NULL,
+    symmetry_index REAL NOT NULL,
+    fault_counts JSONB NOT NULL DEFAULT '{}'::jsonb,
+    slm_coaching_json JSONB,
+    recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 3. High-Frequency Synchronized Kinematic Time-Series (T=64 Windows / 100Hz Curves)
+CREATE TABLE IF NOT EXISTS kinematic_timeseries (
+    time TIMESTAMPTZ NOT NULL,
+    set_id UUID NOT NULL,
+    rep_index INT NOT NULL,
+    knee_angle_deg REAL,
+    hip_angle_deg REAL,
+    trunk_pitch_deg REAL,
+    bar_vel_z_m_s REAL,
+    bar_accel_z_m_s2 REAL,
+    bar_tilt_roll_deg REAL,
+    skeletal_keypoints_2d JSONB
+);
+
+SELECT create_hypertable('kinematic_timeseries', 'time', if_not_exists => TRUE);
