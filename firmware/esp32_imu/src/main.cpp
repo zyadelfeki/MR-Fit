@@ -14,6 +14,8 @@
 static RingbufHandle_t s_packetRingBuffer = NULL;
 static esp_timer_handle_t s_sampleTimer = NULL;
 static SemaphoreHandle_t s_sampleTriggerSem = NULL;
+static QueueHandle_t s_hapticCmdQueue = NULL;
+static volatile bool s_isSleeping = false;
 
 static ImuDriver s_imu;
 static MadgwickAHRS s_ahrs(IMU_SAMPLE_RATE_HZ, MADGWICK_BETA);
@@ -25,12 +27,76 @@ static bool s_bleConnected = false;
 static uint8_t s_rollingSeq = 0;
 
 // Hardware Microsecond Timer Callback (Fires every 10,000 us = 100.0 Hz)
-static void IRAM_ATTR onSampleTimer(void* arg) {
-    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-    xSemaphoreGiveFromISR(s_sampleTriggerSem, &xHigherPriorityTaskWoken);
-    if (xHigherPriorityTaskWoken == pdTRUE) {
-        portYIELD_FROM_ISR();
+// Since dispatch_method is ESP_TIMER_TASK, this runs in timer task context: use xSemaphoreGive
+static void onSampleTimer(void* arg) {
+    if (!s_isSleeping && s_sampleTriggerSem != NULL) {
+        xSemaphoreGive(s_sampleTriggerSem);
     }
+}
+
+// Forward declarations for power states
+void enterInterSetSleep();
+void exitInterSetSleep();
+
+// --- TASK: NON-BLOCKING HAPTIC & POWER MANAGEMENT (PINNED TO CORE 0) ---
+void Task_HapticAndPower(void* pvParameters) {
+    uint8_t cmd = 0;
+    while (true) {
+        if (xQueueReceive(s_hapticCmdQueue, &cmd, portMAX_DELAY) == pdTRUE) {
+            switch (cmd) {
+                case MRFIT_CMD_FAULT_BUZZ: // 0x01: Double buzz (2 x 100ms ON / 80ms OFF)
+                    digitalWrite(PIN_HAPTIC_MOTOR, HIGH);
+                    vTaskDelay(pdMS_TO_TICKS(100));
+                    digitalWrite(PIN_HAPTIC_MOTOR, LOW);
+                    vTaskDelay(pdMS_TO_TICKS(80));
+                    digitalWrite(PIN_HAPTIC_MOTOR, HIGH);
+                    vTaskDelay(pdMS_TO_TICKS(100));
+                    digitalWrite(PIN_HAPTIC_MOTOR, LOW);
+                    break;
+
+                case MRFIT_CMD_FATIGUE_BUZZ: // 0x02: Long buzz (450ms ON)
+                    digitalWrite(PIN_HAPTIC_MOTOR, HIGH);
+                    vTaskDelay(pdMS_TO_TICKS(450));
+                    digitalWrite(PIN_HAPTIC_MOTOR, LOW);
+                    break;
+
+                case MRFIT_CMD_INTERSET_SLEEP: // 0x04: Inter-set low-power sleep
+                    enterInterSetSleep();
+                    break;
+
+                case MRFIT_CMD_WAKE_RESUME: // 0x05: Resume 100 Hz streaming
+                    exitInterSetSleep();
+                    break;
+
+                default:
+                    break;
+            }
+        }
+    }
+}
+
+void enterInterSetSleep() {
+    if (s_isSleeping) return;
+    s_isSleeping = true;
+    if (s_sampleTimer != NULL) {
+        esp_timer_stop(s_sampleTimer);
+    }
+    s_imu.setLowPowerMode(true);
+    digitalWrite(PIN_STATUS_LED, LOW);
+    Serial.println("[MR-Fit] Entered 0x04 inter-set low-power sleep (timer stopped, IMU suspended).");
+}
+
+void exitInterSetSleep() {
+    if (!s_isSleeping) return;
+    s_imu.setLowPowerMode(false);
+    if (s_sampleTimer != NULL) {
+        esp_timer_start_periodic(s_sampleTimer, IMU_TIMER_INTERVAL_US);
+    }
+    s_isSleeping = false;
+    if (s_bleConnected) {
+        digitalWrite(PIN_STATUS_LED, HIGH);
+    }
+    Serial.println("[MR-Fit] Exited sleep: 100 Hz timer and IMU normal mode resumed.");
 }
 
 // --- BLE CALLBACKS ---
@@ -51,17 +117,14 @@ class ControlCharCallbacks : public NimBLECharacteristicCallbacks {
         std::string rxVal = pCharacteristic->getValue();
         if (rxVal.length() >= 1) {
             uint8_t cmd = rxVal[0];
-            if (cmd == 0x01) {
-                // Haptic Buzz: Short Pulse (Form fault or rep turnaround alert)
-                digitalWrite(PIN_HAPTIC_MOTOR, HIGH);
-                delay(120);
-                digitalWrite(PIN_HAPTIC_MOTOR, LOW);
-            } else if (cmd == 0x02) {
-                // Haptic Buzz: Double Pulse (VBT 20% fatigue threshold reached)
-                digitalWrite(PIN_HAPTIC_MOTOR, HIGH); delay(100);
-                digitalWrite(PIN_HAPTIC_MOTOR, LOW);  delay(80);
-                digitalWrite(PIN_HAPTIC_MOTOR, HIGH); delay(100);
-                digitalWrite(PIN_HAPTIC_MOTOR, LOW);
+            // If sleeping and received any valid command other than sleep, wake up first
+            if (s_isSleeping && cmd != MRFIT_CMD_INTERSET_SLEEP) {
+                uint8_t wakeCmd = MRFIT_CMD_WAKE_RESUME;
+                xQueueSend(s_hapticCmdQueue, &wakeCmd, 0);
+            }
+            // Enqueue command for non-blocking execution in dedicated task
+            if (s_hapticCmdQueue != NULL) {
+                xQueueSend(s_hapticCmdQueue, &cmd, 0);
             }
         }
     }
@@ -207,9 +270,10 @@ void setup() {
     Serial.printf("[MR-Fit]   Data Char UUID: %s\n", MRFIT_CHAR_IMU_DATA_UUID);
     Serial.printf("[MR-Fit]   Control Char UUID: %s\n", MRFIT_CHAR_CONTROL_UUID);
 
-    // 3. Create FreeRTOS ring buffer (512-packet capacity)
+    // 3. Create queues and synchronization primitives
     s_packetRingBuffer = xRingbufferCreate(RING_BUFFER_SIZE_BYTES, RINGBUF_TYPE_NOSPLIT);
     s_sampleTriggerSem = xSemaphoreCreateBinary();
+    s_hapticCmdQueue = xQueueCreate(8, sizeof(uint8_t));
 
     // 4. Configure hardware microsecond timer (10,000 us = 100.0 Hz)
     const esp_timer_create_args_t timerArgs = {
@@ -222,8 +286,9 @@ void setup() {
     esp_timer_start_periodic(s_sampleTimer, IMU_TIMER_INTERVAL_US);
 
     // 5. Pin Tasks to dual cores
-    xTaskCreatePinnedToCore(Task_ImuSample,   "ImuSampleTask",  4096, NULL, 5, NULL, 1); // Core 1 (DSP/Sensing)
-    xTaskCreatePinnedToCore(Task_BleTransmit, "BleTransTask",   4096, NULL, 4, NULL, 0); // Core 0 (Radio/BLE)
+    xTaskCreatePinnedToCore(Task_ImuSample,       "ImuSampleTask",    4096, NULL, 5, NULL, 1); // Core 1 (DSP/Sensing)
+    xTaskCreatePinnedToCore(Task_BleTransmit,     "BleTransTask",     4096, NULL, 4, NULL, 0); // Core 0 (Radio/BLE)
+    xTaskCreatePinnedToCore(Task_HapticAndPower,  "HapticPowerTask",  2048, NULL, 3, NULL, 0); // Core 0 (Haptics/Power)
 }
 
 void loop() {

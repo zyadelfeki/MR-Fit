@@ -23,6 +23,9 @@ public:
     // Evaluate stationary dwell / racked status based on recent variance
     bool checkStationaryDwell(float ax, float ay, float az);
 
+    // Put IMU into low-power / suspend mode
+    void setLowPowerMode(bool enable);
+
 private:
     float gyroBiasX = 0.0f;
     float gyroBiasY = 0.0f;

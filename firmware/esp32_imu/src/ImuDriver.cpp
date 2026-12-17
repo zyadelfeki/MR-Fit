@@ -217,3 +217,28 @@ bool ImuDriver::checkStationaryDwell(float ax, float ay, float az) {
     movingVariance = 0.95f * movingVariance + 0.05f * diff;
     return (movingVariance < 0.25f); // Stationary when total variance < 0.25 m/s^2
 }
+
+void ImuDriver::setLowPowerMode(bool enable) {
+#if USE_BMI270
+    Wire.beginTransmission(BMI270_ADDR);
+    Wire.write(0x7D); // PWR_CTRL
+    Wire.write(enable ? 0x00 : 0x0E); // 0x00 = suspend/off, 0x0E = Accel + Gyro on
+    Wire.endTransmission();
+    if (enable) {
+        Wire.beginTransmission(BMI270_ADDR);
+        Wire.write(0x7C); // PWR_CONF
+        Wire.write(0x02); // Enable advanced power save
+        Wire.endTransmission();
+    } else {
+        Wire.beginTransmission(BMI270_ADDR);
+        Wire.write(0x7C); // PWR_CONF
+        Wire.write(0x00); // Disable advanced power save
+        Wire.endTransmission();
+    }
+#else
+    Wire.beginTransmission(MPU6050_ADDR);
+    Wire.write(0x6B); // PWR_MGMT_1
+    Wire.write(enable ? 0x40 : 0x01); // 0x40 = SLEEP bit set, 0x01 = PLL with X gyro
+    Wire.endTransmission();
+#endif
+}
