@@ -2,13 +2,16 @@
 
 ## Current Operational State
 - **Active Role:** Engineer 2 — Embedded Systems, BLE Firmware & Hardware Mechanics Lead.
-- **Immediate Deliverable Delivered:** `/firmware/tools/mock_ble_packet_generator.py` is verified and live. Outputs 100 Hz binary packets to unblock Engineers 3 and 4 immediately.
-- **Embedded C++ Architecture:** Complete PlatformIO FreeRTOS codebase implemented with dual-core pinning, 100 Hz hardware timer, Madgwick gravity subtraction, and NimBLE 20-byte notifications.
+- **Verified Software & Docs:**
+  - Step 0 contract alignment committed (`Roles.txt`, `hardware/BOM.md`, `hardware/MECHANICAL_CLAMP_SPECS.md`).
+  - Phase 1 firmware compiled across all 4 PlatformIO environments (`esp32-s3-bmi270`, `esp32-s3-mpu6050`, `esp32-wroom-bmi270`, `esp32-wroom-mpu6050`).
+  - Host unit test (`firmware/tools/test_ring_buffer.cpp`) and `mock_ble_packet_generator.py --decode` passed.
+  - Phase 2 schematic/BOM fixes (`AP2112K-3.3`, motor bulk cap, DW01A, unmeasured runtime note) and Phase 3 parametric OpenSCAD files (`hardware/cad/*.scad`) committed.
+- **Pending Physical Verification:** No physical hardware procured or bench-tested yet; STLs not exported/verified until test ring coupon is printed.
 
 ## Immediate Next Actions
-1. **Teammate Handoff:**
-   - Provide Engineers 3 & 4 with `/firmware/tools/mock_ble_packet_generator.py` and `BleContract.h` so Android BLE reception and AI spline interpolation can be built immediately against synthetic streams.
+1. **Engineer 4 Agreement:** Confirm proposed `0002` (IMU Data) and `0003` (Command) 128-bit UUIDs and `0x05` Wake opcode with Yahya.
 2. **Physical Hardware Procurement in Cairo (Bab El-Louk):**
-   - Procure ESP32-S3 Mini, Bosch BMI270 breakout, TP4056 Type-C, 650 mAh LiPo, 1027 coin motor, 2N2222, and N52 neodymium magnets (~1,080 EGP).
-3. **Bench Verification:**
-   - Connect MPU-6050 / BMI270 to ESP32 on breadboard; verify 100 Hz packet stream via `mock_ble_packet_generator.py --decode` or Serial plotter.
+   - Procure ESP32-S3 Mini, Bosch BMI270 breakout (+ MPU-6050 backup), TP4056 Type-C (DW01A-protected), 650 mAh LiPo, 1027 coin motor, 2N2222, 1N4007, 47–100µF cap, and N52 neodymium magnets (~1,080 EGP).
+3. **Phase 4 Bench Verification & Coupon Print:**
+   - Execute `firmware/tools/BENCH_TEST_PROTOCOL.md` and print a 50mm clamp test ring before exporting final STLs.
