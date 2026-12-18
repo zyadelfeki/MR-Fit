@@ -77,4 +77,4 @@ python mock_ble_packet_generator.py --decode sample_squat_100hz.bin
 
 ## License
 
-MIT
+MR-Fit team, and MU
