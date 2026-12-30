@@ -8,14 +8,19 @@ Gradle build has not been run, and nothing has run on a phone yet.
 
 ## Add it to the app
 
-The app side is ready as a patch against `feat/mr-fit-mobile-integration` (62742f6). It fills the
-`RealVisionPipeline` slot, binds it, and adds tests. From the root of that branch:
+The app side is a patch against `feat/vision-pipeline-integration` (632ba65). It keeps that branch's
+session screen and framing states, and replaces its `VisionBridge`, its second copy of the Kotlin
+files and its camera dependencies with this plugin. From the root of that branch:
 
 ```bash
+git fetch origin
 git checkout origin/vision-pipeline -- mobile/vision
-git apply mobile/vision/integration/mr_fit_app.patch
+git apply mobile/vision/integration/session_screen.patch
 cd mobile && flutter pub get && flutter test && flutter run
 ```
+
+Check that `mobile/vision/android/src/main/assets/` holds both model files (9 MB and 6 MB). Without
+them Real mode cannot find a pose.
 
 Then choose Settings > Data source > Real. Until the real sensor exists, put `MockSensorSource`
 back on the sensor line of the Real list in `bindings.dart`, or the session stops at pairing.

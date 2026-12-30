@@ -1,0 +1,1452 @@
+diff --git a/docs/INTEGRATION_GUIDE.md b/docs/INTEGRATION_GUIDE.md
+index 6785faf..5fbc6e0 100644
+--- a/docs/INTEGRATION_GUIDE.md
++++ b/docs/INTEGRATION_GUIDE.md
+@@ -60,12 +60,9 @@ must be checked with the real device.
+ 
+ ## Pose model (`RealVisionPipeline`)
+ 
+-The Android implementation is now in `mobile/vision/` and is exposed to Dart by
+-`mobile/android/app/src/main/kotlin/com/mrfit/mr_fit/VisionBridge.kt`. CameraX owns the
+-camera, runs inference on a dedicated executor, and publishes only the newest result
+-through the `mrfit/vision` channel. Add the exported model to
+-`mobile/android/app/src/main/assets/rtmpose_s_256x192_int8_fp16.onnx` before testing
+-Real mode on a phone. The binary is intentionally not stored in Git.
++Implemented by the `mr_fit_vision` plugin in `mobile/vision/` and its adapter,
++`RealVisionPipeline`. The plugin owns the camera and bundles its models. See
++`mobile/vision/README.md` for coordinates, clocks and thresholds.
+ 
+ What it must do:
+ 
+@@ -77,13 +74,11 @@ What it must do:
+ 3. **Frame rate.** Honour `setTargetFps` (30 during a set, 10 at rest) by dropping frames.
+    Run inference off the UI thread (isolate or platform thread).
+ 
+-**Camera frames: read this before starting.** There is no camera code in the app yet.
+-The session calls `analyze(CameraFrame(...))` on a timer at the target fps with an
+-**empty** frame that carries only the time (D-078). A real pipeline should therefore own
+-the camera (`camera` 0.12 is already a dependency: `CameraController.startImageStream`,
+-`CAMERA` permission). Each `analyze` call then answers with its newest result, stamped with
+-that frame's **capture** time on the phone monotonic clock. The contract test allows a
+-result up to 200 ms older than the request.
++**Camera frames.** The session calls `analyze(CameraFrame(...))` on a timer at the target
++fps with an **empty** frame that carries only the time (D-078). The real pipeline therefore
++owns the camera. Each `analyze` call answers with its newest result, stamped with that
++frame's **capture** time on the phone monotonic clock. The contract test allows a result up
++to 200 ms older than the request.
+ 
+ **Camera preview: not covered by the one-binding rule.** The session screens draw the
+ skeleton on black, labelled "SIMULATED POSE" in Mock mode (`SkeletonView` in
+diff --git a/mobile/.gitignore b/mobile/.gitignore
+index 72a4ac3..79f7eca 100644
+--- a/mobile/.gitignore
++++ b/mobile/.gitignore
+@@ -46,6 +46,3 @@ app.*.map.json
+ 
+ # Widget Preview related
+ .widget_preview/
+-
+-# Local exported pose model (large binary)
+-android/app/src/main/assets/*.onnx
+diff --git a/mobile/README.md b/mobile/README.md
+index 12689f8..b394a78 100644
+--- a/mobile/README.md
++++ b/mobile/README.md
+@@ -31,21 +31,9 @@ from the emulator, or `http://<PC-LAN-IP>:8000` from a phone.
+ 
+ ### Real Android vision
+ 
+-The native implementation from `mobile/vision/` is compiled into the Android app. The
+-Flutter `RealVisionPipeline` talks to it through the `mrfit/vision` method channel.
+-CameraX owns the camera and keeps only the newest RGBA frame on a single inference
+-executor. The Android side applies RTMPose, One-Euro smoothing, and the debounced
+-framing validator before returning a result to Dart.
+-
+-To enable pose inference, export the model described in `mobile/vision/README.md` and
+-place it at:
+-
+-```text
+-mobile/android/app/src/main/assets/rtmpose_s_256x192_int8_fp16.onnx
+-```
+-
+-If the asset is absent, the app still builds and launches safely, but Real mode stays
+-in `SEARCHING` until a model is supplied. Mock mode does not request camera permission.
++The `mr_fit_vision` plugin in `mobile/vision/` owns the camera, runs the pose model and
++returns keypoints only. `RealVisionPipeline` adapts it to the session. The models are part
++of the plugin. Camera permission is requested when a Real session reaches positioning.
+ 
+ The framing contract exposes `FRAMING_OK`, `STEP_BACK_LOWER_LIMBS_HIDDEN`, and
+ `SEARCHING`. A complete left or right side is sufficient. Confidence below 0.35 is
+diff --git a/mobile/android/app/build.gradle.kts b/mobile/android/app/build.gradle.kts
+index 4309de4..9844131 100644
+--- a/mobile/android/app/build.gradle.kts
++++ b/mobile/android/app/build.gradle.kts
+@@ -41,15 +41,6 @@ android {
+     }
+ }
+ 
+-dependencies {
+-    // Native camera and on-device pose runtime used by mobile/vision/.
+-    implementation("androidx.camera:camera-camera2:1.4.2")
+-    implementation("androidx.camera:camera-lifecycle:1.4.2")
+-    implementation("androidx.camera:camera-core:1.4.2")
+-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
+-    implementation("com.google.mediapipe:tasks-vision:0.10.35")
+-}
+-
+ kotlin {
+     compilerOptions {
+         jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
+diff --git a/mobile/android/app/src/main/assets/README.md b/mobile/android/app/src/main/assets/README.md
+deleted file mode 100644
+index ed91d43..0000000
+--- a/mobile/android/app/src/main/assets/README.md
++++ /dev/null
+@@ -1,4 +0,0 @@
+-Place the exported RTMPose model here as
+-`rtmpose_s_256x192_int8_fp16.onnx`. The binary is intentionally not checked into
+-the repository. Without it, the native bridge launches safely and reports
+-`SEARCHING` until a model is installed.
+diff --git a/mobile/android/app/src/main/kotlin/com/mrfit/calibration/FramingValidator.kt b/mobile/android/app/src/main/kotlin/com/mrfit/calibration/FramingValidator.kt
+deleted file mode 100644
+index 520346f..0000000
+--- a/mobile/android/app/src/main/kotlin/com/mrfit/calibration/FramingValidator.kt
++++ /dev/null
+@@ -1,124 +0,0 @@
+-package com.mrfit.vision.calibration
+-
+-import kotlin.math.hypot
+-import kotlin.math.max
+-import kotlin.math.min
+-
+-enum class FramingState {
+-    /** Nobody is clearly in the guide yet. No prompt. */
+-    SEARCHING,
+-
+-    /** Lock exposure and white balance, then advance to the 3-tap calibration. */
+-    FRAMING_OK,
+-
+-    /** Prompt "Step back 2 meters - lower limbs not visible" and pause rep counting. */
+-    STEP_BACK_LOWER_LIMBS_HIDDEN,
+-}
+-
+-enum class CameraView { SIDE, OBLIQUE, FRONT, UNKNOWN }
+-
+-/**
+- * Pre-set check that the lifter's whole body is in the guide box.
+- *
+- * One complete side of the body (shoulder, hip, knee, ankle) must be visible, not both: from the
+- * side, the far limbs are hidden behind the near ones. See README.md for the measurements behind
+- * this rule and its threshold.
+- *
+- * [onStateChange] fires on the calling thread, only when [state] changes. Not thread-safe.
+- */
+-class FramingValidator(
+-    exercise: Exercise,
+-    private val onStateChange: (FramingState) -> Unit = {},
+-) {
+-    private val guide = exercise.guide
+-    private val votes = FloatArray(FramingState.entries.size)
+-    private var lastTimestampMs = Double.NaN
+-
+-    /** Debounced state for the UI. */
+-    var state = FramingState.SEARCHING
+-        private set
+-
+-    /** Result for the latest frame alone, for `VisionFramePacket.isFullBodyFramed`. */
+-    var isFullBodyFramed = false
+-        private set
+-
+-    /** Camera angle in the latest frame. A hint for the UI: it does not affect [state]. */
+-    var cameraView = CameraView.UNKNOWN
+-        private set
+-
+-    /** [keypoints] is [17 * 3] = (x_norm, y_norm, confidence); pass the smoothed ones. */
+-    fun update(keypoints: FloatArray, frameWidth: Int, frameHeight: Int, timestampMs: Double) {
+-        val observed = classify(keypoints)
+-        isFullBodyFramed = observed == FramingState.FRAMING_OK
+-        cameraView = classifyView(keypoints, frameWidth, frameHeight)
+-
+-        val dt = (timestampMs - lastTimestampMs).toFloat()
+-        lastTimestampMs = timestampMs
+-        if (dt.isNaN()) return
+-        // Leaky vote: a state wins after about one second, and a few bad frames do not reset it.
+-        val gain = (dt / VOTE_TIME_MS).coerceIn(0f, MAX_VOTE_GAIN)
+-        for (i in votes.indices) {
+-            votes[i] += gain * ((if (i == observed.ordinal) 1f else 0f) - votes[i])
+-        }
+-        if (observed != state && votes[observed.ordinal] > VOTE_TO_SWITCH) {
+-            state = observed
+-            onStateChange(observed)
+-        }
+-    }
+-
+-    private fun classify(k: FloatArray): FramingState {
+-        // A visible shoulder is enough to know someone is there: when the lifter is too close,
+-        // the hips near the edge of the picture score low as well.
+-        var someoneThere = false
+-        for (side in 0..1) {
+-            if (!inGuide(k, LEFT_SHOULDER + side)) continue
+-            someoneThere = true
+-            if (inGuide(k, LEFT_HIP + side) && inGuide(k, LEFT_KNEE + side) && inGuide(k, LEFT_ANKLE + side)) {
+-                return FramingState.FRAMING_OK
+-            }
+-        }
+-        return if (someoneThere) FramingState.STEP_BACK_LOWER_LIMBS_HIDDEN else FramingState.SEARCHING
+-    }
+-
+-    private fun inGuide(k: FloatArray, joint: Int): Boolean =
+-        k[joint * 3 + 2] > MIN_CONFIDENCE && guide.contains(k[joint * 3], k[joint * 3 + 1])
+-
+-    /** Shoulder width over torso length: about 0.65 from the front and below 0.25 from the side. */
+-    private fun classifyView(k: FloatArray, width: Int, height: Int): CameraView {
+-        val weakest = min(
+-            min(k[LEFT_SHOULDER * 3 + 2], k[LEFT_SHOULDER * 3 + 5]),
+-            max(k[LEFT_HIP * 3 + 2], k[LEFT_HIP * 3 + 5]),
+-        )
+-        if (weakest < MIN_VIEW_CONFIDENCE) return CameraView.UNKNOWN
+-        val shoulders = hypot(delta(k, LEFT_SHOULDER, 0) * width, delta(k, LEFT_SHOULDER, 1) * height)
+-        val torso = hypot(
+-            (sum(k, LEFT_SHOULDER, 0) - sum(k, LEFT_HIP, 0)) / 2 * width,
+-            (sum(k, LEFT_SHOULDER, 1) - sum(k, LEFT_HIP, 1)) / 2 * height,
+-        )
+-        return when {
+-            torso < 1f -> CameraView.UNKNOWN
+-            shoulders < SIDE_BELOW * torso -> CameraView.SIDE
+-            shoulders < OBLIQUE_BELOW * torso -> CameraView.OBLIQUE
+-            else -> CameraView.FRONT
+-        }
+-    }
+-
+-    /** COCO stores each right joint directly after its left one. */
+-    private fun delta(k: FloatArray, left: Int, axis: Int) = k[left * 3 + axis] - k[left * 3 + 3 + axis]
+-
+-    private fun sum(k: FloatArray, left: Int, axis: Int) = k[left * 3 + axis] + k[left * 3 + 3 + axis]
+-
+-    companion object {
+-        const val MIN_CONFIDENCE = 0.45f
+-        private const val MIN_VIEW_CONFIDENCE = 0.35f
+-        private const val SIDE_BELOW = 0.25f
+-        private const val OBLIQUE_BELOW = 0.55f
+-        private const val VOTE_TIME_MS = 600f
+-        private const val VOTE_TO_SWITCH = 0.8f
+-        private const val MAX_VOTE_GAIN = 0.25f
+-        private const val LEFT_SHOULDER = 5
+-        private const val LEFT_HIP = 11
+-        private const val LEFT_KNEE = 13
+-        private const val LEFT_ANKLE = 15
+-    }
+-}
+diff --git a/mobile/android/app/src/main/kotlin/com/mrfit/calibration/GuideBox.kt b/mobile/android/app/src/main/kotlin/com/mrfit/calibration/GuideBox.kt
+deleted file mode 100644
+index b5d80a5..0000000
+--- a/mobile/android/app/src/main/kotlin/com/mrfit/calibration/GuideBox.kt
++++ /dev/null
+@@ -1,24 +0,0 @@
+-package com.mrfit.vision.calibration
+-
+-import com.mrfit.vision.pose.Roi
+-
+-/** On-screen framing guide, as fractions of the frame. */
+-data class GuideBox(val left: Float, val top: Float, val right: Float, val bottom: Float) {
+-    fun contains(x: Float, y: Float): Boolean = x in left..right && y in top..bottom
+-
+-    /** Region to run pose estimation on while the lifter is inside the guide. */
+-    fun toRoi(frameWidth: Int, frameHeight: Int): Roi = Roi.fromPersonBox(
+-        left * frameWidth,
+-        top * frameHeight,
+-        (right - left) * frameWidth,
+-        (bottom - top) * frameHeight,
+-    )
+-}
+-
+-/** The four supported exercises. Guides assume an upright phone and need checking in a gym. */
+-enum class Exercise(val guide: GuideBox) {
+-    SQUAT(GuideBox(0.10f, 0.05f, 0.90f, 0.95f)),
+-    DEADLIFT(GuideBox(0.10f, 0.05f, 0.90f, 0.95f)),
+-    BENCH_PRESS(GuideBox(0.03f, 0.25f, 0.97f, 0.85f)),
+-    PUSH_UP(GuideBox(0.03f, 0.25f, 0.97f, 0.85f)),
+-}
+diff --git a/mobile/android/app/src/main/kotlin/com/mrfit/filter/KeypointSmoother.kt b/mobile/android/app/src/main/kotlin/com/mrfit/filter/KeypointSmoother.kt
+deleted file mode 100644
+index 1db5033..0000000
+--- a/mobile/android/app/src/main/kotlin/com/mrfit/filter/KeypointSmoother.kt
++++ /dev/null
+@@ -1,63 +0,0 @@
+-package com.mrfit.vision.filter
+-
+-import com.mrfit.vision.pose.COCO_KEYPOINTS
+-import kotlin.math.max
+-
+-/**
+- * Smooths the 17 keypoints and flags occluded ones, without allocating.
+- *
+- * Keypoints arrive normalised to 0..1, where speeds are far too small for the filter to open up:
+- * it would lag by about 140 ms. They are therefore filtered in pixels of a frame whose longer
+- * side is [REFERENCE_SIDE], which also makes the tuning independent of camera resolution.
+- *
+- * Not thread-safe: use it on the inference thread.
+- */
+-class KeypointSmoother(minCutoffHz: Float = 1.0f, beta: Float = 0.05f) {
+-    private val filters = Array(COCO_KEYPOINTS * 2) { OneEuroFilter(minCutoffHz, beta) }
+-    private var lastTimestampMs = Double.NaN
+-
+-    /**
+-     * Reads [raw] and writes [smoothed], both [17 * 3] = (x_norm, y_norm, confidence), and sets
+-     * [occlusionMask] where confidence is below [OCCLUDED_BELOW]. Occluded positions are still
+-     * filtered, not hidden, so consumers must check the mask.
+-     *
+-     * Skip frames in which no person was found. After a gap longer than [MAX_GAP_MS] the
+-     * filters restart instead of gliding over from a stale position.
+-     */
+-    fun smooth(
+-        raw: FloatArray,
+-        frameWidth: Int,
+-        frameHeight: Int,
+-        timestampMs: Double,
+-        smoothed: FloatArray,
+-        occlusionMask: BooleanArray,
+-    ) {
+-        val gapMs = timestampMs - lastTimestampMs
+-        if (gapMs > MAX_GAP_MS) reset()
+-        lastTimestampMs = timestampMs
+-        val dt = (gapMs / 1000.0).toFloat()
+-
+-        val scale = REFERENCE_SIDE / max(frameWidth, frameHeight)
+-        val scaleX = frameWidth * scale
+-        val scaleY = frameHeight * scale
+-        for (k in 0 until COCO_KEYPOINTS) {
+-            val at = k * 3
+-            smoothed[at] = filters[k * 2].filter(raw[at] * scaleX, dt) / scaleX
+-            smoothed[at + 1] = filters[k * 2 + 1].filter(raw[at + 1] * scaleY, dt) / scaleY
+-            smoothed[at + 2] = raw[at + 2]
+-            occlusionMask[k] = raw[at + 2] < OCCLUDED_BELOW
+-        }
+-    }
+-
+-    /** Call when a set starts or the camera or pose backend changes. */
+-    fun reset() {
+-        filters.forEach(OneEuroFilter::reset)
+-        lastTimestampMs = Double.NaN
+-    }
+-
+-    companion object {
+-        const val OCCLUDED_BELOW = 0.35f
+-        const val MAX_GAP_MS = 500.0
+-        private const val REFERENCE_SIDE = 640f
+-    }
+-}
+diff --git a/mobile/android/app/src/main/kotlin/com/mrfit/filter/OneEuroFilter.kt b/mobile/android/app/src/main/kotlin/com/mrfit/filter/OneEuroFilter.kt
+deleted file mode 100644
+index 5189749..0000000
+--- a/mobile/android/app/src/main/kotlin/com/mrfit/filter/OneEuroFilter.kt
++++ /dev/null
+@@ -1,40 +0,0 @@
+-package com.mrfit.vision.filter
+-
+-import kotlin.math.PI
+-import kotlin.math.abs
+-
+-/**
+- * One-Euro filter for a single coordinate: heavy smoothing at rest, little lag in motion.
+- *
+- * The cutoff is [minCutoffHz] + [beta] * speed, so [beta] depends on the unit of the input.
+- * The defaults are for pixels; see [KeypointSmoother], which handles the conversion.
+- */
+-class OneEuroFilter(
+-    private val minCutoffHz: Float = 1.0f,
+-    private val beta: Float = 0.05f,
+-    private val speedCutoffHz: Float = 1.0f,
+-) {
+-    private var value = 0f
+-    private var speed = 0f
+-    private var started = false
+-
+-    fun reset() {
+-        started = false
+-    }
+-
+-    /** [dtSeconds] is the time since the previous sample. It is ignored for the first one. */
+-    fun filter(sample: Float, dtSeconds: Float): Float {
+-        if (!started) {
+-            value = sample
+-            speed = 0f
+-            started = true
+-            return value
+-        }
+-        require(dtSeconds > 0f) { "timestamps must increase" }
+-        speed += alpha(speedCutoffHz, dtSeconds) * ((sample - value) / dtSeconds - speed)
+-        value += alpha(minCutoffHz + beta * abs(speed), dtSeconds) * (sample - value)
+-        return value
+-    }
+-
+-    private fun alpha(cutoffHz: Float, dt: Float): Float = 1f / (1f + 1f / (2f * PI.toFloat() * dt * cutoffHz))
+-}
+diff --git a/mobile/android/app/src/main/kotlin/com/mrfit/mr_fit/MainActivity.kt b/mobile/android/app/src/main/kotlin/com/mrfit/mr_fit/MainActivity.kt
+index e9b10b3..d742a9f 100644
+--- a/mobile/android/app/src/main/kotlin/com/mrfit/mr_fit/MainActivity.kt
++++ b/mobile/android/app/src/main/kotlin/com/mrfit/mr_fit/MainActivity.kt
+@@ -1,29 +1,5 @@
+ package com.mrfit.mr_fit
+ 
+ import io.flutter.embedding.android.FlutterActivity
+-import io.flutter.embedding.engine.FlutterEngine
+-import io.flutter.plugin.common.MethodChannel
+ 
+-class MainActivity : FlutterActivity() {
+-    private var visionBridge: VisionBridge? = null
+-
+-    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+-        super.configureFlutterEngine(flutterEngine)
+-        visionBridge = VisionBridge(this)
+-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "mrfit/vision")
+-            .setMethodCallHandler(visionBridge)
+-    }
+-
+-    override fun onDestroy() {
+-        visionBridge?.stop()
+-        visionBridge = null
+-        super.onDestroy()
+-    }
+-
+-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+-        if (requestCode == 7001 && grantResults.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+-            visionBridge?.start()
+-        }
+-    }
+-}
++class MainActivity : FlutterActivity()
+diff --git a/mobile/android/app/src/main/kotlin/com/mrfit/mr_fit/VisionBridge.kt b/mobile/android/app/src/main/kotlin/com/mrfit/mr_fit/VisionBridge.kt
+deleted file mode 100644
+index 77f9bca..0000000
+--- a/mobile/android/app/src/main/kotlin/com/mrfit/mr_fit/VisionBridge.kt
++++ /dev/null
+@@ -1,136 +0,0 @@
+-package com.mrfit.mr_fit
+-
+-import android.Manifest
+-import android.app.Activity
+-import android.content.pm.PackageManager
+-import androidx.camera.core.CameraSelector
+-import androidx.camera.core.ImageAnalysis
+-import androidx.camera.core.ImageProxy
+-import androidx.camera.core.Preview
+-import androidx.camera.lifecycle.ProcessCameraProvider
+-import androidx.core.app.ActivityCompat
+-import androidx.core.content.ContextCompat
+-import com.mrfit.vision.calibration.Exercise
+-import com.mrfit.vision.calibration.FramingState
+-import com.mrfit.vision.calibration.FramingValidator
+-import com.mrfit.vision.filter.KeypointSmoother
+-import com.mrfit.vision.pose.PoseEstimate
+-import com.mrfit.vision.pose.PoseEstimator
+-import com.mrfit.vision.pose.Roi
+-import com.mrfit.vision.pose.RtmPoseEstimator
+-import com.mrfit.vision.pose.RtmPoseSpec
+-import com.mrfit.vision.pose.RgbaFrame
+-import io.flutter.plugin.common.MethodCall
+-import io.flutter.plugin.common.MethodChannel
+-import java.nio.ByteBuffer
+-import java.util.concurrent.Executors
+-
+-/** CameraX owner for the Flutter `mrfit/vision` channel.
+- *
+- * Frames are analyzed on one executor and only the newest pose crosses the
+- * channel. No image is retained or written to disk. The RTMPose asset is
+- * optional at build time so the app can still launch in mock mode.
+- */
+-class VisionBridge(private val activity: Activity) : MethodChannel.MethodCallHandler {
+-    private val executor = Executors.newSingleThreadExecutor()
+-    private val smoother = KeypointSmoother()
+-    private val estimate = PoseEstimate()
+-    private val smooth = FloatArray(17 * 3)
+-    private val occluded = BooleanArray(17)
+-    private var estimator: PoseEstimator? = null
+-    private var validator = FramingValidator(Exercise.SQUAT)
+-    @Volatile private var latest: Map<String, Any?>? = null
+-    private var provider: ProcessCameraProvider? = null
+-    @Volatile private var targetFps = 30
+-    @Volatile private var lastAnalyzedNs = Long.MIN_VALUE
+-
+-    override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+-        when (call.method) {
+-            "start" -> { start(); result.success(null) }
+-            "stop" -> { stop(); result.success(null) }
+-            "setTargetFps" -> { targetFps = (call.argument<Int>("fps") ?: 30).coerceIn(1, 60); result.success(null) }
+-            "latest" -> result.success(latest ?: mapOf("personInFrame" to false, "framingState" to "SEARCHING"))
+-            else -> result.notImplemented()
+-        }
+-    }
+-
+-    fun start() {
+-        if (ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+-            ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.CAMERA), CAMERA_REQUEST)
+-            return
+-        }
+-        if (provider != null) return
+-        try {
+-            val model = activity.assets.open(MODEL_ASSET).use { it.readBytes() }
+-            estimator = RtmPoseEstimator(model)
+-        } catch (_: Exception) {
+-            // A release build may intentionally omit the model. Mock mode and
+-            // the rest of the application remain usable with SEARCHING output.
+-            estimator = null
+-        }
+-        val future = ProcessCameraProvider.getInstance(activity)
+-        future.addListener({
+-            provider = future.get()
+-            val analysis = ImageAnalysis.Builder()
+-                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+-                .build()
+-            analysis.setAnalyzer(executor) { image -> analyze(image) }
+-            provider?.unbindAll()
+-            provider?.bindToLifecycle(activity as androidx.lifecycle.LifecycleOwner,
+-                CameraSelector.DEFAULT_BACK_CAMERA, Preview.Builder().build(), analysis)
+-        }, ContextCompat.getMainExecutor(activity))
+-    }
+-
+-    fun stop() {
+-        provider?.unbindAll()
+-        provider = null
+-        estimator?.close()
+-        estimator = null
+-        latest = null
+-        smoother.reset()
+-    }
+-
+-    private fun analyze(image: ImageProxy) {
+-        try {
+-            val nowNs = image.imageInfo.timestamp
+-            val minPeriod = 1_000_000_000L / targetFps
+-            if (lastAnalyzedNs != Long.MIN_VALUE && nowNs - lastAnalyzedNs < minPeriod) return
+-            lastAnalyzedNs = nowNs
+-            val plane = image.planes.firstOrNull() ?: return
+-            val buffer = plane.buffer
+-            val frame = RgbaFrame(buffer, image.width, image.height, plane.rowStride)
+-            val model = estimator ?: return
+-            val roi = Roi(image.width / 2f, image.height / 2f, image.width.toFloat(), image.height.toFloat())
+-            if (!model.estimate(frame, roi, image.imageInfo.timestamp / 1_000_000L, estimate)) return
+-            smoother.smooth(estimate.keypoints2D, image.width, image.height,
+-                image.imageInfo.timestamp / 1_000_000.0, smooth, occluded)
+-            validator.update(smooth, image.width, image.height, image.imageInfo.timestamp / 1_000_000.0)
+-            val points = (0 until 17).map { k ->
+-                mapOf("x" to smooth[k * 3].coerceIn(0f, 1f).toDouble(),
+-                    "y" to smooth[k * 3 + 1].coerceIn(0f, 1f).toDouble(),
+-                    "confidence" to smooth[k * 3 + 2].coerceIn(0f, 1f).toDouble(),
+-                    "occluded" to occluded[k])
+-            }
+-            val state = validator.state
+-            latest = mapOf(
+-                "tMonoNs" to image.imageInfo.timestamp,
+-                "keypoints" to points,
+-                "personInFrame" to points.any { (it["confidence"] as Number).toDouble() >= KeypointSmoother.OCCLUDED_BELOW },
+-                "framingState" to state.name,
+-                "framingScore" to when (state) {
+-                    FramingState.FRAMING_OK -> 1.0
+-                    FramingState.STEP_BACK_LOWER_LIMBS_HIDDEN -> 0.5
+-                    FramingState.SEARCHING -> 0.0
+-                },
+-            )
+-        } finally {
+-            image.close()
+-        }
+-    }
+-
+-    companion object {
+-        private const val CAMERA_REQUEST = 7001
+-        private const val MODEL_ASSET = "rtmpose_s_256x192_int8_fp16.onnx"
+-    }
+-}
+diff --git a/mobile/android/app/src/main/kotlin/com/mrfit/pose/BlazePoseEstimator.kt b/mobile/android/app/src/main/kotlin/com/mrfit/pose/BlazePoseEstimator.kt
+deleted file mode 100644
+index 3564ce3..0000000
+--- a/mobile/android/app/src/main/kotlin/com/mrfit/pose/BlazePoseEstimator.kt
++++ /dev/null
+@@ -1,59 +0,0 @@
+-package com.mrfit.vision.pose
+-
+-import android.content.Context
+-import com.google.mediapipe.framework.image.ByteBufferImageBuilder
+-import com.google.mediapipe.framework.image.MPImage
+-import com.google.mediapipe.tasks.core.BaseOptions
+-import com.google.mediapipe.tasks.vision.core.RunningMode
+-import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker
+-
+-/**
+- * Version A fallback: MediaPipe BlazePose, which also yields hip-relative 3D in metres.
+- *
+- * MediaPipe finds and tracks the person itself, so the ROI is ignored. Its 33 landmarks are
+- * reduced to COCO-17 for the shared 2D output. [modelAsset] is a pose_landmarker_*.task asset.
+- */
+-class BlazePoseEstimator(context: Context, modelAsset: String) : PoseEstimator {
+-    private val landmarker = PoseLandmarker.createFromOptions(
+-        context,
+-        PoseLandmarker.PoseLandmarkerOptions.builder()
+-            .setBaseOptions(BaseOptions.builder().setModelAssetPath(modelAsset).build())
+-            .setRunningMode(RunningMode.VIDEO)
+-            .setNumPoses(1)
+-            .build(),
+-    )
+-
+-    override fun estimate(frame: RgbaFrame, roi: Roi, timestampMs: Long, out: PoseEstimate): Boolean {
+-        out.clear()
+-        require(frame.rowStride == frame.width * 4) { "MediaPipe needs a tightly packed frame" }
+-        frame.pixels.rewind()
+-        val image = ByteBufferImageBuilder(frame.pixels, frame.width, frame.height, MPImage.IMAGE_FORMAT_RGBA).build()
+-        val result = image.use { landmarker.detectForVideo(it, timestampMs) }
+-        val image2D = result.landmarks().firstOrNull() ?: return false
+-        val world = result.worldLandmarks().firstOrNull() ?: return false
+-
+-        for (k in 0 until COCO_KEYPOINTS) {
+-            val landmark = image2D[COCO_FROM_BLAZEPOSE[k]]
+-            out.keypoints2D[k * 3] = landmark.x()
+-            out.keypoints2D[k * 3 + 1] = landmark.y()
+-            out.keypoints2D[k * 3 + 2] = landmark.visibility().orElse(0f)
+-        }
+-        for (i in 0 until BLAZEPOSE_LANDMARKS) {
+-            val landmark = world[i]
+-            out.keypoints3D[i * 4] = landmark.x()
+-            out.keypoints3D[i * 4 + 1] = landmark.y()
+-            out.keypoints3D[i * 4 + 2] = landmark.z()
+-            out.keypoints3D[i * 4 + 3] = landmark.visibility().orElse(0f)
+-        }
+-        out.has3D = true
+-        return true
+-    }
+-
+-    override fun close() = landmarker.close()
+-
+-    companion object {
+-        /** BlazePose index of each COCO keypoint: nose, eyes, ears, then left/right limb pairs. */
+-        internal val COCO_FROM_BLAZEPOSE =
+-            intArrayOf(0, 2, 5, 7, 8, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28)
+-    }
+-}
+diff --git a/mobile/android/app/src/main/kotlin/com/mrfit/pose/PoseTypes.kt b/mobile/android/app/src/main/kotlin/com/mrfit/pose/PoseTypes.kt
+deleted file mode 100644
+index 206565f..0000000
+--- a/mobile/android/app/src/main/kotlin/com/mrfit/pose/PoseTypes.kt
++++ /dev/null
+@@ -1,67 +0,0 @@
+-package com.mrfit.vision.pose
+-
+-import java.nio.ByteBuffer
+-
+-const val COCO_KEYPOINTS = 17
+-const val BLAZEPOSE_LANDMARKS = 33
+-
+-/**
+- * An upright RGBA_8888 camera frame in a direct buffer. The buffer is only borrowed for the
+- * duration of [PoseEstimator.estimate]: estimators never keep, store or transmit pixels.
+- */
+-class RgbaFrame(
+-    val pixels: ByteBuffer,
+-    val width: Int,
+-    val height: Int,
+-    val rowStride: Int = width * 4,
+-) {
+-    init {
+-        require(pixels.isDirect) { "pixels must be a direct buffer" }
+-        require(rowStride >= width * 4) { "rowStride is smaller than one row" }
+-        require(pixels.capacity() >= rowStride * (height - 1) + width * 4) { "pixels is smaller than the frame" }
+-    }
+-}
+-
+-/** Region of the frame to run pose estimation on, in pixels. */
+-data class Roi(val centerX: Float, val centerY: Float, val width: Float, val height: Float) {
+-    companion object {
+-        private const val PADDING = 1.25f
+-        private const val ASPECT = RtmPoseSpec.INPUT_WIDTH.toFloat() / RtmPoseSpec.INPUT_HEIGHT
+-
+-        /** Pads a person box (left, top, width, height) and grows it to the model's 3:4 aspect. */
+-        fun fromPersonBox(left: Float, top: Float, width: Float, height: Float): Roi {
+-            var w = width * PADDING
+-            var h = height * PADDING
+-            if (w > h * ASPECT) h = w / ASPECT else w = h * ASPECT
+-            return Roi(left + width / 2, top + height / 2, w, h)
+-        }
+-    }
+-}
+-
+-/** Reusable output of [PoseEstimator.estimate]. Copy the arrays before publishing them. */
+-class PoseEstimate {
+-    /** COCO-17 as (x_norm, y_norm, confidence), normalised by frame width and height, unsmoothed. */
+-    val keypoints2D = FloatArray(COCO_KEYPOINTS * 3)
+-
+-    /** BlazePose-33 as (x, y, z, visibility) in metres relative to the hip midpoint. */
+-    val keypoints3D = FloatArray(BLAZEPOSE_LANDMARKS * 4)
+-
+-    /** True only when the active backend filled [keypoints3D] for this frame. */
+-    var has3D = false
+-        internal set
+-
+-    internal fun clear() {
+-        keypoints2D.fill(0f)
+-        keypoints3D.fill(0f)
+-        has3D = false
+-    }
+-}
+-
+-/** Not thread-safe: create, use and close an estimator on the same inference thread. */
+-interface PoseEstimator : AutoCloseable {
+-    /**
+-     * Fills [out] and returns true, or clears [out] and returns false if no person was found.
+-     * [timestampMs] must increase from frame to frame.
+-     */
+-    fun estimate(frame: RgbaFrame, roi: Roi, timestampMs: Long, out: PoseEstimate): Boolean
+-}
+diff --git a/mobile/android/app/src/main/kotlin/com/mrfit/pose/RoiPreprocessor.kt b/mobile/android/app/src/main/kotlin/com/mrfit/pose/RoiPreprocessor.kt
+deleted file mode 100644
+index 157dc26..0000000
+--- a/mobile/android/app/src/main/kotlin/com/mrfit/pose/RoiPreprocessor.kt
++++ /dev/null
+@@ -1,43 +0,0 @@
+-package com.mrfit.vision.pose
+-
+-import java.nio.FloatBuffer
+-import kotlin.math.floor
+-
+-/**
+- * Bilinear crop, resize and normalisation into an NCHW float tensor, without allocating.
+- * Must match ai/vision_export/preprocess.py.
+- */
+-object RoiPreprocessor {
+-    private val MEAN = floatArrayOf(123.675f, 116.28f, 103.53f)
+-    private val STD = floatArrayOf(58.395f, 57.12f, 57.375f)
+-    private const val PLANE = RtmPoseSpec.INPUT_WIDTH * RtmPoseSpec.INPUT_HEIGHT
+-
+-    fun fill(frame: RgbaFrame, roi: Roi, tensor: FloatBuffer) {
+-        val stepX = roi.width / RtmPoseSpec.INPUT_WIDTH
+-        val stepY = roi.height / RtmPoseSpec.INPUT_HEIGHT
+-        val left = roi.centerX - roi.width / 2
+-        val top = roi.centerY - roi.height / 2
+-        for (v in 0 until RtmPoseSpec.INPUT_HEIGHT) {
+-            val sourceY = top + v * stepY
+-            val y0 = floor(sourceY).toInt()
+-            val fy = sourceY - y0
+-            for (u in 0 until RtmPoseSpec.INPUT_WIDTH) {
+-                val sourceX = left + u * stepX
+-                val x0 = floor(sourceX).toInt()
+-                val fx = sourceX - x0
+-                val index = v * RtmPoseSpec.INPUT_WIDTH + u
+-                for (c in 0 until 3) {
+-                    val upper = sample(frame, x0, y0, c) * (1 - fx) + sample(frame, x0 + 1, y0, c) * fx
+-                    val lower = sample(frame, x0, y0 + 1, c) * (1 - fx) + sample(frame, x0 + 1, y0 + 1, c) * fx
+-                    tensor.put(c * PLANE + index, (upper * (1 - fy) + lower * fy - MEAN[c]) / STD[c])
+-                }
+-            }
+-        }
+-    }
+-
+-    /** Pixels outside the frame are black, as in training. */
+-    private fun sample(frame: RgbaFrame, x: Int, y: Int, channel: Int): Int {
+-        if (x < 0 || y < 0 || x >= frame.width || y >= frame.height) return 0
+-        return frame.pixels.get(y * frame.rowStride + x * 4 + channel).toInt() and 0xFF
+-    }
+-}
+diff --git a/mobile/android/app/src/main/kotlin/com/mrfit/pose/RtmPoseEstimator.kt b/mobile/android/app/src/main/kotlin/com/mrfit/pose/RtmPoseEstimator.kt
+deleted file mode 100644
+index a9e391e..0000000
+--- a/mobile/android/app/src/main/kotlin/com/mrfit/pose/RtmPoseEstimator.kt
++++ /dev/null
+@@ -1,92 +0,0 @@
+-package com.mrfit.vision.pose
+-
+-import ai.onnxruntime.OnnxTensor
+-import ai.onnxruntime.OrtEnvironment
+-import ai.onnxruntime.OrtException
+-import ai.onnxruntime.OrtSession
+-import ai.onnxruntime.providers.NNAPIFlags
+-import java.nio.ByteBuffer
+-import java.nio.ByteOrder
+-import java.nio.FloatBuffer
+-import java.util.EnumSet
+-
+-enum class ExecutionProvider { QNN, NNAPI, CPU }
+-
+-/**
+- * RTMPose-s (SimCC) on ONNX Runtime. Input and output tensors are allocated once and reused.
+- *
+- * [preferred] is tried first and CPU is used if this build or device does not support it;
+- * [provider] reports which one is running. QNN requires the onnxruntime-android-qnn artifact.
+- */
+-class RtmPoseEstimator(
+-    model: ByteArray,
+-    preferred: ExecutionProvider = ExecutionProvider.NNAPI,
+-) : PoseEstimator {
+-    var provider: ExecutionProvider = preferred
+-        private set
+-
+-    private val environment = OrtEnvironment.getEnvironment()
+-    private val session = createSession(model)
+-
+-    private val input = directFloats(3 * RtmPoseSpec.INPUT_HEIGHT * RtmPoseSpec.INPUT_WIDTH)
+-    private val simccX = directFloats(COCO_KEYPOINTS * RtmPoseSpec.BINS_X)
+-    private val simccY = directFloats(COCO_KEYPOINTS * RtmPoseSpec.BINS_Y)
+-    private val inputs = mapOf(
+-        "input" to tensor(input, 3, RtmPoseSpec.INPUT_HEIGHT, RtmPoseSpec.INPUT_WIDTH),
+-    )
+-    private val outputs = mapOf(
+-        "simcc_x" to tensor(simccX, COCO_KEYPOINTS, RtmPoseSpec.BINS_X),
+-        "simcc_y" to tensor(simccY, COCO_KEYPOINTS, RtmPoseSpec.BINS_Y),
+-    )
+-
+-    override fun estimate(frame: RgbaFrame, roi: Roi, timestampMs: Long, out: PoseEstimate): Boolean {
+-        out.clear()
+-        RoiPreprocessor.fill(frame, roi, input)
+-        session.run(inputs, emptySet(), outputs).close()
+-        SimccDecoder.decode(simccX, simccY, out.keypoints2D)
+-
+-        val scaleX = roi.width / RtmPoseSpec.INPUT_WIDTH
+-        val scaleY = roi.height / RtmPoseSpec.INPUT_HEIGHT
+-        val left = roi.centerX - roi.width / 2
+-        val top = roi.centerY - roi.height / 2
+-        for (k in 0 until COCO_KEYPOINTS) {
+-            out.keypoints2D[k * 3] = (left + out.keypoints2D[k * 3] * scaleX) / frame.width
+-            out.keypoints2D[k * 3 + 1] = (top + out.keypoints2D[k * 3 + 1] * scaleY) / frame.height
+-        }
+-        return true
+-    }
+-
+-    override fun close() {
+-        inputs.values.forEach(OnnxTensor::close)
+-        outputs.values.forEach(OnnxTensor::close)
+-        session.close()
+-    }
+-
+-    private fun createSession(model: ByteArray): OrtSession {
+-        if (provider != ExecutionProvider.CPU) {
+-            try {
+-                return openSession(model, provider)
+-            } catch (_: OrtException) {
+-                provider = ExecutionProvider.CPU
+-            }
+-        }
+-        return openSession(model, ExecutionProvider.CPU)
+-    }
+-
+-    private fun openSession(model: ByteArray, target: ExecutionProvider): OrtSession =
+-        OrtSession.SessionOptions().use { options ->
+-            when (target) {
+-                ExecutionProvider.QNN -> options.addQnn(mapOf("backend_path" to "libQnnHtp.so"))
+-                // Runs the float layers in FP16. The weights are already stored at that precision.
+-                ExecutionProvider.NNAPI -> options.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
+-                ExecutionProvider.CPU -> Unit
+-            }
+-            environment.createSession(model, options)
+-        }
+-
+-    private fun tensor(buffer: FloatBuffer, vararg shape: Int): OnnxTensor =
+-        OnnxTensor.createTensor(environment, buffer, longArrayOf(1, *shape.map(Int::toLong).toLongArray()))
+-
+-    private fun directFloats(size: Int): FloatBuffer =
+-        ByteBuffer.allocateDirect(size * Float.SIZE_BYTES).order(ByteOrder.nativeOrder()).asFloatBuffer()
+-}
+diff --git a/mobile/android/app/src/main/kotlin/com/mrfit/pose/SimccDecoder.kt b/mobile/android/app/src/main/kotlin/com/mrfit/pose/SimccDecoder.kt
+deleted file mode 100644
+index 552ad23..0000000
+--- a/mobile/android/app/src/main/kotlin/com/mrfit/pose/SimccDecoder.kt
++++ /dev/null
+@@ -1,65 +0,0 @@
+-package com.mrfit.vision.pose
+-
+-import java.nio.FloatBuffer
+-import kotlin.math.exp
+-import kotlin.math.min
+-
+-object RtmPoseSpec {
+-    const val INPUT_WIDTH = 192
+-    const val INPUT_HEIGHT = 256
+-    const val SPLIT_RATIO = 2
+-    const val BINS_X = INPUT_WIDTH * SPLIT_RATIO
+-    const val BINS_Y = INPUT_HEIGHT * SPLIT_RATIO
+-}
+-
+-/**
+- * Decodes RTMPose SimCC scores without allocating. Must match ai/vision_export/simcc.py.
+- *
+- * Each axis is the softmax expectation over a small window around the argmax bin. The window
+- * is local so that a second mode (left/right confusion) cannot drag the estimate.
+- */
+-object SimccDecoder {
+-    private const val SOFTMAX_BETA = 10f
+-    private const val RADIUS = 15
+-
+-    /** Writes (x, y, score) per keypoint into [out], with x and y in model-input pixels. */
+-    fun decode(simccX: FloatBuffer, simccY: FloatBuffer, out: FloatArray) {
+-        for (k in 0 until COCO_KEYPOINTS) {
+-            val startX = k * RtmPoseSpec.BINS_X
+-            val startY = k * RtmPoseSpec.BINS_Y
+-            val peakX = argmax(simccX, startX, RtmPoseSpec.BINS_X)
+-            val peakY = argmax(simccY, startY, RtmPoseSpec.BINS_Y)
+-            out[k * 3] = refine(simccX, startX, RtmPoseSpec.BINS_X, peakX) / RtmPoseSpec.SPLIT_RATIO
+-            out[k * 3 + 1] = refine(simccY, startY, RtmPoseSpec.BINS_Y, peakY) / RtmPoseSpec.SPLIT_RATIO
+-            // A keypoint is only as certain as its less certain axis.
+-            out[k * 3 + 2] = min(simccX.get(startX + peakX), simccY.get(startY + peakY)).coerceIn(0f, 1f)
+-        }
+-    }
+-
+-    private fun argmax(scores: FloatBuffer, start: Int, bins: Int): Int {
+-        var best = 0
+-        var bestScore = scores.get(start)
+-        for (i in 1 until bins) {
+-            val score = scores.get(start + i)
+-            if (score > bestScore) {
+-                bestScore = score
+-                best = i
+-            }
+-        }
+-        return best
+-    }
+-
+-    private fun refine(scores: FloatBuffer, start: Int, bins: Int, peak: Int): Float {
+-        // Shrinks symmetrically at the borders to stay unbiased.
+-        val half = min(min(peak, bins - 1 - peak), RADIUS)
+-        val top = scores.get(start + peak)
+-        var total = 0f
+-        var moment = 0f
+-        for (offset in -half..half) {
+-            val weight = exp(SOFTMAX_BETA * (scores.get(start + peak + offset) - top))
+-            total += weight
+-            moment += weight * offset
+-        }
+-        return peak + moment / total
+-    }
+-}
+diff --git a/mobile/android/app/src/main/kotlin/com/mrfit/pose/SwitchablePoseEstimator.kt b/mobile/android/app/src/main/kotlin/com/mrfit/pose/SwitchablePoseEstimator.kt
+deleted file mode 100644
+index 6ea04ed..0000000
+--- a/mobile/android/app/src/main/kotlin/com/mrfit/pose/SwitchablePoseEstimator.kt
++++ /dev/null
+@@ -1,53 +0,0 @@
+-package com.mrfit.vision.pose
+-
+-enum class PoseBackend {
+-    /** Default: RTMPose-s, 2D only. */
+-    RTMPOSE,
+-
+-    /** Version A safe fallback: BlazePose, 2D plus metric 3D. */
+-    BLAZEPOSE,
+-}
+-
+-/**
+- * Runtime toggle between the two backends. Only one is loaded at a time, to keep memory down.
+- *
+- * [select] may be called from any thread, such as a settings screen; the swap happens at the
+- * start of the next [estimate], on the inference thread. [create] builds the given backend.
+- */
+-class SwitchablePoseEstimator(
+-    initial: PoseBackend = PoseBackend.RTMPOSE,
+-    private val create: (PoseBackend) -> PoseEstimator,
+-) : PoseEstimator {
+-    @Volatile
+-    private var requested = initial
+-
+-    /** Backend that produced the most recent estimate, or null before the first one. */
+-    @Volatile
+-    var active: PoseBackend? = null
+-        private set
+-
+-    private var estimator: PoseEstimator? = null
+-
+-    fun select(backend: PoseBackend) {
+-        requested = backend
+-    }
+-
+-    override fun estimate(frame: RgbaFrame, roi: Roi, timestampMs: Long, out: PoseEstimate): Boolean =
+-        current().estimate(frame, roi, timestampMs, out)
+-
+-    override fun close() {
+-        estimator?.close()
+-        estimator = null
+-        active = null
+-    }
+-
+-    private fun current(): PoseEstimator {
+-        val target = requested
+-        estimator?.let { if (active == target) return it }
+-        close()
+-        return create(target).also {
+-            estimator = it
+-            active = target
+-        }
+-    }
+-}
+diff --git a/mobile/lib/app/bindings.dart b/mobile/lib/app/bindings.dart
+index 06c503e..0535e4f 100644
+--- a/mobile/lib/app/bindings.dart
++++ b/mobile/lib/app/bindings.dart
+@@ -23,6 +23,7 @@ import '../domain/session/session_ports.dart';
+ import '../domain/timesync/time_sync.dart';
+ import '../domain/vision/vision_pipeline.dart';
+ import '../domain/workout/workout_models.dart';
++import 'session/session_controller.dart';
+ 
+ enum SourceMode { mock, real }
+ 
+@@ -95,6 +96,15 @@ final simulationHooksProvider = Provider<SimulationHooks?>((ref) {
+   return ref.watch(mockWorldProvider);
+ });
+ 
++RealVisionPipeline realVisionPipeline(Ref ref) {
++  final p = RealVisionPipeline(
++    clock: ref.watch(monotonicClockProvider),
++    exercise: () => ref.read(sessionControllerProvider).exercise,
++  );
++  ref.onDispose(p.stop);
++  return p;
++}
++
+ List<Override> sourceOverrides(SourceMode mode) => switch (mode) {
+   SourceMode.mock => [
+     sourceModeProvider.overrideWithValue(SourceMode.mock),
+@@ -118,12 +128,6 @@ List<Override> sourceOverrides(SourceMode mode) => switch (mode) {
+     sensorSourceProvider.overrideWith(
+       (ref) => RealSensorSource(timeSync: ref.watch(timeSyncProvider)),
+     ),
+-    visionPipelineProvider.overrideWith((ref) {
+-      final pipeline = RealVisionPipeline();
+-      ref.onDispose(() {
+-        pipeline.dispose();
+-      });
+-      return pipeline;
+-    }),
++    visionPipelineProvider.overrideWith(realVisionPipeline),
+   ],
+ };
+diff --git a/mobile/lib/data/vision/real/real_vision_pipeline.dart b/mobile/lib/data/vision/real/real_vision_pipeline.dart
+index 40d0cec..a210bc1 100644
+--- a/mobile/lib/data/vision/real/real_vision_pipeline.dart
++++ b/mobile/lib/data/vision/real/real_vision_pipeline.dart
+@@ -1,119 +1,147 @@
+-// REAL SLOT — Android bridge for the native pipeline in mobile/vision/.
+-// The bridge owns the camera and returns the newest capture, so the Flutter
+-// session never moves camera pixels through the UI isolate.
+-//
+-// The Android side performs all five steps. This class only translates the
+-// channel payload into the domain contract used by the session controller.
++/// REAL. Pose pipeline on the phone's back camera: RTMPose-s through the `mr_fit_vision`
++/// plugin (mobile/vision/). The plugin owns the camera; pixels never reach Dart.
++///
++/// The session asks for results on a timer ([analyze]); each call answers with the newest
++/// frame it has not returned yet, or with nothing. The interface has no "stop", so the
++/// camera closes by itself once the session has stopped asking.
++library;
+ 
++import 'dart:async';
++
++import 'package:mr_fit_vision/mr_fit_vision.dart' as native;
++import 'package:permission_handler/permission_handler.dart';
++
++import '../../../core/clock.dart';
+ import '../../../domain/vision/vision_models.dart';
+ import '../../../domain/vision/vision_pipeline.dart';
++import '../../../domain/workout/workout_models.dart';
++
++/// Thrown by [RealVisionPipeline.analyze]. The session shows the message of an
++/// [UnimplementedError] and stops asking, which is what a missing camera needs too.
++class VisionUnavailable extends UnimplementedError {
++  VisionUnavailable(String super.message);
++}
+ 
+-import 'package:flutter/services.dart';
++Future<bool> _askForCamera() async => (await Permission.camera.request()).isGranted;
+ 
+ class RealVisionPipeline implements VisionPipeline {
+-  RealVisionPipeline({MethodChannel? channel})
+-    : _channel = channel ?? const MethodChannel('mrfit/vision') {
+-    // Camera permission is requested by the Android bridge only when the real
+-    // source is selected. Mock mode never touches the channel.
+-    _invokeSafely('start');
+-  }
++  RealVisionPipeline({
++    required this.clock,
++    required this.exercise,
++    native.MrFitVision? vision,
++    this.requestPermission = _askForCamera,
++    this.idleTimeout = const Duration(seconds: 3),
++  }) : _vision = vision ?? native.MrFitVision();
+ 
+-  final MethodChannel _channel;
+-  int _fps = 30;
++  final MonotonicClock clock;
+ 
+-  @override
+-  VisionCapabilities get capabilities => const VisionCapabilities(
+-    pipelineName: 'AndroidVisionPipeline',
+-    keypointSet: 'coco17',
+-    maxFps: 30,
+-  );
++  /// Current exercise; it selects the framing guide. Read on every [analyze].
++  final Exercise? Function() exercise;
++  final Future<bool> Function() requestPermission;
++  final Duration idleTimeout;
++
++  /// As in the native occlusion mask.
++  static const _occludedBelow = 0.35;
++  static const _maxAgeNs = 200 * 1000000;
++
++  final native.MrFitVision _vision;
++  final _aligner = native.ClockAligner();
++  StreamSubscription<native.VisionPose>? _poses;
++  Timer? _idle;
++  Exercise? _runningExercise;
++  VisionFrameResult? _newest;
++  String? _failure;
++  int _fps = 30;
+ 
+   @override
+-  Stream<VisionFrameResult> analyze(CameraFrame f) async* {
+-    Object? raw;
+-    try {
+-      raw = await _channel.invokeMethod<Object?>('latest', {
+-        'requestedNs': f.tMonoNs,
+-      });
+-    } on MissingPluginException {
+-      yield VisionFrameResult(
+-        tMonoNs: f.tMonoNs,
+-        keypoints: const <Keypoint>[],
+-        personInFrame: false,
+-        framingScore: 0,
+-        framingState: FramingState.searching,
+-      );
+-      return;
+-    } on PlatformException {
+-      yield VisionFrameResult(
+-        tMonoNs: f.tMonoNs,
+-        keypoints: const <Keypoint>[],
+-        personInFrame: false,
+-        framingScore: 0,
+-        framingState: FramingState.searching,
+-      );
+-      return;
+-    }
+-    if (raw is! Map) return;
+-    final map = Map<Object?, Object?>.from(raw);
+-    final points =
+-        (map['keypoints'] as List<Object?>?)
+-            ?.map((p) => Map<Object?, Object?>.from(p as Map))
+-            .map(
+-              (p) => Keypoint(
+-                (p['x'] as num).toDouble(),
+-                (p['y'] as num).toDouble(),
+-                (p['confidence'] as num).toDouble(),
+-                occluded: p['occluded'] == true,
+-              ),
+-            )
+-            .toList(growable: false) ??
+-        const <Keypoint>[];
+-    final state = switch (map['framingState']) {
+-      'FRAMING_OK' => FramingState.framingOk,
+-      'STEP_BACK_LOWER_LIMBS_HIDDEN' => FramingState.stepBackLowerLimbsHidden,
+-      'SEARCHING' => FramingState.searching,
+-      _ => null,
+-    };
+-    yield VisionFrameResult(
+-      tMonoNs: (map['tMonoNs'] as num?)?.toInt() ?? f.tMonoNs,
+-      keypoints: points,
+-      personInFrame: map['personInFrame'] == true,
+-      framingScore: (map['framingScore'] as num?)?.toDouble(),
+-      framingState: state,
+-    );
+-  }
++  VisionCapabilities get capabilities => const VisionCapabilities(pipelineName: 'RTMPose-s');
+ 
+   @override
+   void setTargetFps(int fps) {
+-    _fps = fps.clamp(1, 60);
+-    _invokeSafely('setTargetFps', {'fps': _fps});
++    _fps = fps.clamp(1, 30);
++    if (_poses != null) unawaited(_vision.setTargetFps(_fps));
+   }
+ 
+   @override
+   int get targetFps => _fps;
+ 
+-  Future<void> dispose() async {
+-    try {
+-      await _channel.invokeMethod<void>('stop');
+-    } on MissingPluginException {
+-      // Unit tests and non-Android targets have no native camera channel.
+-    } on PlatformException {
+-      // Camera teardown is best effort during provider disposal.
+-    } on Object {
+-      // ServicesBinding is absent in pure Dart tests.
++  @override
++  Stream<VisionFrameResult> analyze(CameraFrame f) {
++    if (_failure case final message?) {
++      _failure = null; // the next session tries again
++      throw VisionUnavailable(message);
+     }
+-  }
++    _idle?.cancel();
++    _idle = Timer(idleTimeout, stop);
+ 
+-  void _invokeSafely(String method, [Map<String, Object?>? arguments]) {
+-    try {
+-      _channel.invokeMethod<void>(method, arguments).catchError((_) {});
+-    } on MissingPluginException {
+-      // The real binding is only available on Android.
+-    } on PlatformException {
+-      // Keep the domain pipeline usable when the camera is unavailable.
+-    } on Object {
+-      // ServicesBinding is absent in pure Dart tests.
++    final wanted = exercise() ?? Exercise.squat;
++    if (_poses == null) {
++      _start(wanted);
++    } else if (wanted != _runningExercise) {
++      _runningExercise = wanted;
++      _newest = null;
++      unawaited(_vision.setExercise(wanted.wire));
+     }
++
++    final r = _newest;
++    _newest = null;
++    if (r == null || f.tMonoNs - r.tMonoNs > _maxAgeNs) return const Stream.empty();
++    return Stream.value(r);
++  }
++
++  void stop() {
++    _idle?.cancel();
++    final poses = _poses;
++    if (poses == null) return;
++    _poses = null;
++    _newest = null;
++    unawaited(poses.cancel());
++    unawaited(_vision.stop());
++  }
++
++  void _start(Exercise wanted) {
++    _runningExercise = wanted;
++    final poses = _poses = _vision.poses.listen(_onPose, onError: (Object e) => _fail('Camera: $e'));
++    unawaited(() async {
++      try {
++        final granted = await requestPermission();
++        if (_poses != poses) return; // stopped while the dialog was open
++        if (!granted) return _fail('Allow camera access to track your movement');
++        await _vision.start(exercise: _runningExercise!.wire, fps: _fps);
++      } on Exception catch (e) {
++        _fail('Camera: $e');
++      }
++    }());
++  }
++
++  void _fail(String message) {
++    if (_poses == null) return;
++    stop();
++    _failure = message;
++  }
++
++  void _onPose(native.VisionPose p) {
++    final now = clock.nowNs();
++    _aligner.observe(sentNs: p.sentNs, receivedAppNs: now);
++    final captured = _aligner.toAppNs(p.captureNs);
++    _newest = VisionFrameResult(
++      tMonoNs: captured < now ? captured : now,
++      keypoints: [
++        // Square coordinates: the engine computes angles from x and y directly.
++        for (var i = 0; i < Coco17.count; i++)
++          if (p.squarePosition(i) case (final x, final y)) Keypoint(x, y, p.confidence(i), occluded: p.confidence(i) < _occludedBelow),
++      ],
++      personInFrame: p.personVisible,
++      framingScore: switch (p.framing) {
++        native.FramingState.framingOk => 1.0,
++        native.FramingState.stepBack => 0.5,
++        native.FramingState.searching => 0.0,
++      },
++      framingState: switch (p.framing) {
++        native.FramingState.framingOk => FramingState.framingOk,
++        native.FramingState.stepBack => FramingState.stepBackLowerLimbsHidden,
++        native.FramingState.searching => FramingState.searching,
++      },
++    );
+   }
+ }
+diff --git a/mobile/pubspec.yaml b/mobile/pubspec.yaml
+index db9214a..8c23846 100644
+--- a/mobile/pubspec.yaml
++++ b/mobile/pubspec.yaml
+@@ -31,6 +31,8 @@ dependencies:
+   uuid: ^4.6.0
+   permission_handler: ^13.0.2
+   collection: ^1.19.1
++  mr_fit_vision:           # camera pose pipeline (Engineer 1)
++    path: vision
+ 
+ dev_dependencies:
+   flutter_test:
+diff --git a/mobile/test/app/bindings_test.dart b/mobile/test/app/bindings_test.dart
+index 7e99a85..dfbd193 100644
+--- a/mobile/test/app/bindings_test.dart
++++ b/mobile/test/app/bindings_test.dart
+@@ -7,7 +7,6 @@ import 'package:mr_fit/data/sensors/mock/mock_sensor_source.dart';
+ import 'package:mr_fit/data/sensors/real/real_sensor_source.dart';
+ import 'package:mr_fit/data/timesync/tap_time_sync.dart';
+ import 'package:mr_fit/data/vision/mock/mock_vision_pipeline.dart';
+-import 'package:mr_fit/data/vision/real/real_vision_pipeline.dart';
+ import 'package:mr_fit/domain/sensors/sensor_source.dart';
+ import 'package:mr_fit/domain/vision/vision_pipeline.dart';
+ import 'package:mr_fit/domain/workout/workout_models.dart';
+@@ -37,7 +36,7 @@ void main() {
+         sourceModeProvider.overrideWithValue(SourceMode.real),
+         timeSyncProvider.overrideWith((ref) => TapTimeSync()),
+         sensorSourceProvider.overrideWith(sensor ?? (ref) => RealSensorSource(timeSync: ref.watch(timeSyncProvider))),
+-        visionPipelineProvider.overrideWith(vision ?? (ref) => RealVisionPipeline()),
++        visionPipelineProvider.overrideWith(vision ?? realVisionPipeline),
+         simulationHooksProvider.overrideWithValue(null),
+       ];
+ 
+diff --git a/mobile/test/data/real_vision_pipeline_test.dart b/mobile/test/data/real_vision_pipeline_test.dart
+new file mode 100644
+index 0000000..9bb25cf
+--- /dev/null
++++ b/mobile/test/data/real_vision_pipeline_test.dart
+@@ -0,0 +1,146 @@
++// RealVisionPipeline against a fake plugin: what the session relies on, without a camera.
++import 'dart:async';
++import 'dart:typed_data';
++
++import 'package:flutter_test/flutter_test.dart';
++import 'package:mr_fit/core/clock.dart';
++import 'package:mr_fit/data/vision/real/real_vision_pipeline.dart';
++import 'package:mr_fit/domain/vision/vision_models.dart';
++import 'package:mr_fit/domain/workout/workout_models.dart';
++import 'package:mr_fit_vision/mr_fit_vision.dart' as native;
++
++class FakeVision implements native.MrFitVision {
++  final log = <String>[];
++  final controller = StreamController<native.VisionPose>.broadcast(sync: true);
++
++  @override
++  Stream<native.VisionPose> get poses => controller.stream;
++  @override
++  Future<void> start({required String exercise, int fps = 30, native.PoseBackend backend = native.PoseBackend.rtmpose}) async =>
++      log.add('start $exercise $fps');
++  @override
++  Future<void> stop() async => log.add('stop');
++  @override
++  Future<void> setExercise(String exercise) async => log.add('exercise $exercise');
++  @override
++  Future<void> setTargetFps(int fps) async => log.add('fps $fps');
++  @override
++  Future<void> setBackend(native.PoseBackend backend) async {}
++}
++
++const ms = 1000000;
++
++/// Android's clock runs 5 s ahead of the app's.
++native.VisionPose pose({required int capturedAppNs, required int sentAppNs, native.FramingState framing = native.FramingState.framingOk}) =>
++    native.VisionPose(
++      keypoints: Float32List.fromList([for (var i = 0; i < 17; i++) ...[0.0, i / 16, 0.9]]),
++      width: 480,
++      height: 640,
++      captureNs: capturedAppNs + 5000 * ms,
++      sentNs: sentAppNs + 5000 * ms,
++      framing: framing,
++      cameraView: native.CameraView.side,
++      personVisible: true,
++      latencyMs: 15,
++    );
++
++void main() {
++  late FakeVision vision;
++  late FakeClock clock;
++  late Exercise? exercise;
++  late bool granted;
++  late RealVisionPipeline p;
++
++  setUp(() {
++    vision = FakeVision();
++    clock = FakeClock(1000 * ms);
++    exercise = Exercise.squat;
++    granted = true;
++    p = RealVisionPipeline(
++        clock: clock, exercise: () => exercise, vision: vision, requestPermission: () async => granted);
++    addTearDown(p.stop);
++  });
++
++  Future<List<VisionFrameResult>> ask() =>
++      p.analyze(CameraFrame(tMonoNs: clock.nowNs(), width: 0, height: 0)).toList();
++
++  test('opens the camera on the first request and returns each frame once, on the app clock', () async {
++    expect(await ask(), isEmpty);
++    await pumpEventQueue();
++    expect(vision.log, ['start squat 30']);
++
++    vision.controller.add(pose(capturedAppNs: 970 * ms, sentAppNs: 1000 * ms));
++    final r = (await ask()).single;
++    expect(r.tMonoNs, 970 * ms);
++    expect(r.framingScore, 1.0);
++    expect(r.framingState, FramingState.framingOk);
++    expect(r.keypoints.first.occluded, isFalse);
++    expect(await ask(), isEmpty, reason: 'not the same frame twice');
++  });
++
++  test('keypoints are in square coordinates: 480x640 is centred, not stretched', () async {
++    await ask();
++    vision.controller.add(pose(capturedAppNs: 990 * ms, sentAppNs: 1000 * ms));
++    final k = (await ask()).single.keypoints;
++    expect(k, hasLength(Coco17.count));
++    expect(k.first.x, closeTo(80 / 640, 1e-9));
++    expect(k.last.y, closeTo(1, 1e-9));
++  });
++
++  test('stale frames are not returned', () async {
++    await ask();
++    vision.controller.add(pose(capturedAppNs: 990 * ms, sentAppNs: 1000 * ms));
++    clock.advance(const Duration(milliseconds: 300));
++    expect(await ask(), isEmpty);
++  });
++
++  test('step back and searching stay below the session threshold of 0.8', () async {
++    await ask();
++    for (final (sent, expected) in [
++      (native.FramingState.stepBack, FramingState.stepBackLowerLimbsHidden),
++      (native.FramingState.searching, FramingState.searching),
++    ]) {
++      vision.controller.add(pose(capturedAppNs: 990 * ms, sentAppNs: 1000 * ms, framing: sent));
++      final r = (await ask()).single;
++      expect(r.framingScore, lessThan(0.8));
++      expect(r.framingState, expected);
++    }
++  });
++
++  test('follows the exercise and the frame rate', () async {
++    await ask();
++    await pumpEventQueue();
++    exercise = Exercise.pushUp;
++    await ask();
++    p.setTargetFps(10);
++    expect(p.targetFps, 10);
++    expect(vision.log, ['start squat 30', 'exercise push_up', 'fps 10']);
++  });
++
++  test('a refused permission is reported once, then the next session can retry', () async {
++    granted = false;
++    await ask();
++    await pumpEventQueue();
++    expect(ask, throwsA(isA<UnimplementedError>()));
++    granted = true;
++    await ask();
++    await pumpEventQueue();
++    expect(vision.log.last, 'start squat 30');
++  });
++
++  test('a camera failure closes the camera and is reported', () async {
++    await ask();
++    await pumpEventQueue();
++    vision.controller.addError(Exception('in use'));
++    expect(vision.log.last, 'stop');
++    expect(ask, throwsA(isA<VisionUnavailable>()));
++  });
++
++  testWidgets('closes the camera when the session stops asking', (tester) async {
++    p.analyze(CameraFrame(tMonoNs: clock.nowNs(), width: 0, height: 0));
++    await tester.pump(const Duration(seconds: 2));
++    expect(vision.log, isNot(contains('stop')));
++    await tester.pump(const Duration(seconds: 2));
++    expect(vision.log, contains('stop'));
++  });
++}
