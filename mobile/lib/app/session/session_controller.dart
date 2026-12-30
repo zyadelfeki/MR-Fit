@@ -32,6 +32,7 @@ final class SessionState {
     this.loadKg,
     this.setIndex = 1,
     this.framingScore,
+    this.framingState,
     this.framed = false,
     this.tapsSent = 0,
     this.tapsMatched = 0,
@@ -53,6 +54,7 @@ final class SessionState {
   final double? loadKg;
   final int setIndex;
   final double? framingScore;
+  final FramingState? framingState;
   final bool framed;
   final int tapsSent;
   final int tapsMatched;
@@ -76,6 +78,7 @@ final class SessionState {
     Object? loadKg = _keep,
     int? setIndex,
     Object? framingScore = _keep,
+    Object? framingState = _keep,
     bool? framed,
     int? tapsSent,
     int? tapsMatched,
@@ -87,38 +90,52 @@ final class SessionState {
     Object? cue = _keep,
     Object? summary = _keep,
     Object? restStartedNs = _keep,
-  }) =>
-      SessionState(
-        phase: identical(phase, _keep) ? this.phase : phase as WorkoutPhase?,
-        device: device ?? this.device,
-        error: identical(error, _keep) ? this.error : error as String?,
-        exercise: identical(exercise, _keep) ? this.exercise : exercise as Exercise?,
-        goal: identical(goal, _keep) ? this.goal : goal as Goal?,
-        loadKg: identical(loadKg, _keep) ? this.loadKg : loadKg as double?,
-        setIndex: setIndex ?? this.setIndex,
-        framingScore: identical(framingScore, _keep) ? this.framingScore : framingScore as double?,
-        framed: framed ?? this.framed,
-        tapsSent: tapsSent ?? this.tapsSent,
-        tapsMatched: tapsMatched ?? this.tapsMatched,
-        calibrated: calibrated ?? this.calibrated,
-        calibrationNote: identical(calibrationNote, _keep) ? this.calibrationNote : calibrationNote as String?,
-        setRunning: setRunning ?? this.setRunning,
-        live: identical(live, _keep) ? this.live : live as LiveMetrics?,
-        pose: identical(pose, _keep) ? this.pose : pose as List<Keypoint>?,
-        cue: identical(cue, _keep) ? this.cue : cue as String?,
-        summary: identical(summary, _keep) ? this.summary : summary as SetSummaryPayload?,
-        restStartedNs: identical(restStartedNs, _keep) ? this.restStartedNs : restStartedNs as int?,
-      );
+  }) => SessionState(
+    phase: identical(phase, _keep) ? this.phase : phase as WorkoutPhase?,
+    device: device ?? this.device,
+    error: identical(error, _keep) ? this.error : error as String?,
+    exercise: identical(exercise, _keep)
+        ? this.exercise
+        : exercise as Exercise?,
+    goal: identical(goal, _keep) ? this.goal : goal as Goal?,
+    loadKg: identical(loadKg, _keep) ? this.loadKg : loadKg as double?,
+    setIndex: setIndex ?? this.setIndex,
+    framingScore: identical(framingScore, _keep)
+        ? this.framingScore
+        : framingScore as double?,
+    framingState: identical(framingState, _keep)
+        ? this.framingState
+        : framingState as FramingState?,
+    framed: framed ?? this.framed,
+    tapsSent: tapsSent ?? this.tapsSent,
+    tapsMatched: tapsMatched ?? this.tapsMatched,
+    calibrated: calibrated ?? this.calibrated,
+    calibrationNote: identical(calibrationNote, _keep)
+        ? this.calibrationNote
+        : calibrationNote as String?,
+    setRunning: setRunning ?? this.setRunning,
+    live: identical(live, _keep) ? this.live : live as LiveMetrics?,
+    pose: identical(pose, _keep) ? this.pose : pose as List<Keypoint>?,
+    cue: identical(cue, _keep) ? this.cue : cue as String?,
+    summary: identical(summary, _keep)
+        ? this.summary
+        : summary as SetSummaryPayload?,
+    restStartedNs: identical(restStartedNs, _keep)
+        ? this.restStartedNs
+        : restStartedNs as int?,
+  );
 }
 
 /// Spoken cue for a rep's faults (most serious first).
 String faultCue(Set<FaultFlag> faults) {
-  if (faults.contains(FaultFlag.lumbarFlexion)) return 'Keep your back neutral. Chest up.';
+  if (faults.contains(FaultFlag.lumbarFlexion))
+    return 'Keep your back neutral. Chest up.';
   if (faults.contains(FaultFlag.valgus)) return 'Knees out.';
   return 'Go a little deeper.';
 }
 
-final sessionControllerProvider = NotifierProvider<SessionController, SessionState>(SessionController.new);
+final sessionControllerProvider =
+    NotifierProvider<SessionController, SessionState>(SessionController.new);
 
 /// The 7-phase session (D-017, D-074): pair → exercise/goal → positioning → calibration →
 /// live set → set conclusion → rest audit, then the next set or the end.
@@ -191,7 +208,10 @@ class SessionController extends Notifier<SessionState> {
       await s.connect();
     } on UnimplementedError catch (e) {
       if (ref.mounted) {
-        state = state.copyWith(error: 'No real sensor is available yet (${e.message}). Switch to Mock in Settings.');
+        state = state.copyWith(
+          error:
+              'No real sensor is available yet (${e.message}). Switch to Mock in Settings.',
+        );
       }
     }
   }
@@ -237,9 +257,18 @@ class SessionController extends Notifier<SessionState> {
 
   Scenario get currentScenario => Scenarios.byId(ref.read(scenarioProvider));
 
-  void chooseSetup({required Exercise exercise, required Goal goal, double? loadKg}) {
+  void chooseSetup({
+    required Exercise exercise,
+    required Goal goal,
+    double? loadKg,
+  }) {
     if (state.phase != WorkoutPhase.exerciseGoal) return;
-    state = state.copyWith(exercise: exercise, goal: goal, loadKg: loadKg, error: null);
+    state = state.copyWith(
+      exercise: exercise,
+      goal: goal,
+      loadKg: loadKg,
+      error: null,
+    );
     if (!state.framed) {
       _enterPositioning();
     } else if (!state.calibrated) {
@@ -261,12 +290,20 @@ class SessionController extends Notifier<SessionState> {
 
   void _onFrame(VisionFrameResult r) {
     if (!ref.mounted || state.phase == null) return;
-    state = state.copyWith(pose: r.personInFrame ? r.keypoints : null, framingScore: r.framingScore);
+    state = state.copyWith(
+      pose: r.personInFrame ? r.keypoints : null,
+      framingScore: r.framingScore,
+      framingState: r.framingState,
+    );
     if (state.phase == WorkoutPhase.positioning) {
-      final ok = (r.framingScore ?? 0) >= framingThreshold;
+      final ok =
+          r.framingState == FramingState.framingOk ||
+          (r.framingState == null && (r.framingScore ?? 0) >= framingThreshold);
       if (!ok) {
         _framedSinceNs = null;
-      } else if ((_framedSinceNs ??= r.tMonoNs) + framedHold.inMicroseconds * 1000 <= r.tMonoNs) {
+      } else if ((_framedSinceNs ??= r.tMonoNs) +
+              framedHold.inMicroseconds * 1000 <=
+          r.tMonoNs) {
         state = state.copyWith(framed: true);
         _say('Good. Hold that position.');
         _enterCalibration();
@@ -281,10 +318,14 @@ class SessionController extends Notifier<SessionState> {
     final period = Duration(microseconds: (1e6 / vision.targetFps).round());
     _frameTimer = Timer.periodic(period, (_) {
       try {
-        vision.analyze(CameraFrame(tMonoNs: _clock.nowNs(), width: 0, height: 0)).listen(_onFrame);
+        vision
+            .analyze(CameraFrame(tMonoNs: _clock.nowNs(), width: 0, height: 0))
+            .listen(_onFrame);
       } on UnimplementedError catch (e) {
         _frameTimer?.cancel();
-        state = state.copyWith(error: 'No pose model is available yet (${e.message}).');
+        state = state.copyWith(
+          error: 'No pose model is available yet (${e.message}).',
+        );
       }
     });
   }
@@ -295,7 +336,12 @@ class SessionController extends Notifier<SessionState> {
     _unmatchedTaps.clear();
     _taps.clear();
     _lastSpikeNs = null;
-    state = state.copyWith(phase: WorkoutPhase.calibration, tapsSent: 0, tapsMatched: 0, calibrationNote: null);
+    state = state.copyWith(
+      phase: WorkoutPhase.calibration,
+      tapsSent: 0,
+      tapsMatched: 0,
+      calibrationNote: null,
+    );
     _say('Tap the bar three times.');
   }
 
@@ -311,15 +357,25 @@ class SessionController extends Notifier<SessionState> {
 
   void _matchTap(SensorSample s) {
     final windowNs = tapMatchWindow.inMicroseconds * 1000;
-    while (_unmatchedTaps.isNotEmpty && _clock.nowNs() - _unmatchedTaps.first > windowNs) {
+    while (_unmatchedTaps.isNotEmpty &&
+        _clock.nowNs() - _unmatchedTaps.first > windowNs) {
       _unmatchedTaps.removeAt(0);
-      state = state.copyWith(tapsSent: state.tapsSent - 1, calibrationNote: 'The sensor did not feel that tap. Tap again.');
+      state = state.copyWith(
+        tapsSent: state.tapsSent - 1,
+        calibrationNote: 'The sensor did not feel that tap. Tap again.',
+      );
     }
-    if (s.channel != Channels.accelZ || s.value < 9.81 + tapSpikeAboveG || _unmatchedTaps.isEmpty) return;
+    if (s.channel != Channels.accelZ ||
+        s.value < 9.81 + tapSpikeAboveG ||
+        _unmatchedTaps.isEmpty)
+      return;
     final last = _lastSpikeNs;
-    if (last != null && s.tMonoNs - last < 150 * 1000000) return; // same tap, next sample
+    if (last != null && s.tMonoNs - last < 150 * 1000000)
+      return; // same tap, next sample
     _lastSpikeNs = s.tMonoNs;
-    _taps.add(TapEvent(phoneMonoNs: _unmatchedTaps.removeAt(0), sensorNs: s.tMonoNs));
+    _taps.add(
+      TapEvent(phoneMonoNs: _unmatchedTaps.removeAt(0), sensorNs: s.tMonoNs),
+    );
     state = state.copyWith(tapsMatched: _taps.length);
     if (_taps.length >= tapsNeeded) unawaited(_finishCalibration());
   }
@@ -335,13 +391,18 @@ class SessionController extends Notifier<SessionState> {
       state = state.copyWith(
         calibrated: true,
         phase: WorkoutPhase.liveSet,
-        calibrationNote: 'Clock offset ${ts.offset.inMilliseconds} ms'
+        calibrationNote:
+            'Clock offset ${ts.offset.inMilliseconds} ms'
             '${jitter == null ? '' : ', spread ${jitter.inMilliseconds} ms'}',
       );
       _say('Calibrated. Start the set when you are ready.');
     } on StateError catch (e) {
       if (!ref.mounted) return;
-      state = state.copyWith(tapsSent: 0, tapsMatched: 0, calibrationNote: '${e.message}. Tap three times again.');
+      state = state.copyWith(
+        tapsSent: 0,
+        tapsMatched: 0,
+        calibrationNote: '${e.message}. Tap three times again.',
+      );
     }
   }
 
@@ -351,7 +412,11 @@ class SessionController extends Notifier<SessionState> {
     await _attaching;
     final sensor = _sensor;
     final exercise = state.exercise, goal = state.goal;
-    if (state.phase != WorkoutPhase.liveSet || state.setRunning || sensor == null || exercise == null || goal == null) {
+    if (state.phase != WorkoutPhase.liveSet ||
+        state.setRunning ||
+        sensor == null ||
+        exercise == null ||
+        goal == null) {
       return;
     }
     final vision = ref.read(visionPipelineProvider);
@@ -361,10 +426,16 @@ class SessionController extends Notifier<SessionState> {
       goal: goal,
       setIndex: state.setIndex,
       dataSource: ref.read(dataSourceProvider),
-      deviceLabels: [sensor.capabilities.sourceName, vision.capabilities.pipelineName],
+      deviceLabels: [
+        sensor.capabilities.sourceName,
+        vision.capabilities.pipelineName,
+      ],
       loadKg: state.loadKg,
     );
-    final m = await ref.read(metricsSessionFactoryProvider)(ctx, sensor.capabilities);
+    final m = await ref.read(metricsSessionFactoryProvider)(
+      ctx,
+      sensor.capabilities,
+    );
     if (!ref.mounted) {
       m.dispose();
       return;
@@ -382,7 +453,13 @@ class SessionController extends Notifier<SessionState> {
     _restartFrameTicker();
     _hooks?.startSet(_clock.nowNs());
     _flushTimer = Timer.periodic(sampleFlushInterval, (_) => _flush());
-    state = state.copyWith(setRunning: true, live: null, cue: null, summary: null, error: null);
+    state = state.copyWith(
+      setRunning: true,
+      live: null,
+      cue: null,
+      summary: null,
+      error: null,
+    );
     _haptic(HapticCommand.wake);
   }
 
@@ -412,7 +489,8 @@ class SessionController extends Notifier<SessionState> {
   void _onEvent(EngineEvent e) {
     if (!ref.mounted) return;
     switch (e) {
-      case FaultDetected(:final repIndex, :final faults) when repIndex > _faultCuedRep:
+      case FaultDetected(:final repIndex, :final faults)
+          when repIndex > _faultCuedRep:
         _faultCuedRep = repIndex;
         _haptic(HapticCommand.faultDoubleBuzz);
         final text = faultCue(faults);
@@ -420,7 +498,8 @@ class SessionController extends Notifier<SessionState> {
         _say(text);
       case FatigueCapReached(:final capPct):
         _haptic(HapticCommand.fatigueLongBuzz);
-        final text = 'Velocity loss passed your ${capPct.round()} percent limit. Rack the bar.';
+        final text =
+            'Velocity loss passed your ${capPct.round()} percent limit. Rack the bar.';
         state = state.copyWith(cue: text);
         _say(text);
       case SetConcluded():
@@ -444,15 +523,26 @@ class SessionController extends Notifier<SessionState> {
     _flush();
     final m = _metrics!;
     try {
-      final p = await m.finish(startedAt: _startedAt, endedAt: DateTime.now().toUtc());
+      final p = await m.finish(
+        startedAt: _startedAt,
+        endedAt: DateTime.now().toUtc(),
+      );
       await ref.read(completedSetSinkProvider)(p);
       if (!ref.mounted) return;
       state = state.copyWith(
-          summary: p, phase: WorkoutPhase.restAudit, setRunning: false, restStartedNs: _clock.nowNs());
+        summary: p,
+        phase: WorkoutPhase.restAudit,
+        setRunning: false,
+        restStartedNs: _clock.nowNs(),
+      );
       _say('Set saved. ${p.repsCompleted} reps.');
     } on Object catch (e) {
       if (!ref.mounted) return;
-      state = state.copyWith(phase: WorkoutPhase.restAudit, setRunning: false, error: 'The set could not be saved: $e');
+      state = state.copyWith(
+        phase: WorkoutPhase.restAudit,
+        setRunning: false,
+        error: 'The set could not be saved: $e',
+      );
     } finally {
       await _stopMetrics();
       _concluding = false;
@@ -473,11 +563,19 @@ class SessionController extends Notifier<SessionState> {
   Future<void> nextSet() async {
     if (state.phase != WorkoutPhase.restAudit) return;
     state = state.copyWith(
-        phase: WorkoutPhase.exerciseGoal, setIndex: state.setIndex + 1, live: null, cue: null, summary: null,
-        restStartedNs: null, error: null);
+      phase: WorkoutPhase.exerciseGoal,
+      setIndex: state.setIndex + 1,
+      live: null,
+      cue: null,
+      summary: null,
+      restStartedNs: null,
+      error: null,
+    );
     if (_mock) {
       final ids = ScenarioId.values;
-      await selectScenario(ids[(ids.indexOf(ref.read(scenarioProvider)) + 1) % ids.length]);
+      await selectScenario(
+        ids[(ids.indexOf(ref.read(scenarioProvider)) + 1) % ids.length],
+      );
     }
   }
 

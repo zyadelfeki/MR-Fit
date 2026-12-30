@@ -60,6 +60,13 @@ must be checked with the real device.
 
 ## Pose model (`RealVisionPipeline`)
 
+The Android implementation is now in `mobile/vision/` and is exposed to Dart by
+`mobile/android/app/src/main/kotlin/com/mrfit/mr_fit/VisionBridge.kt`. CameraX owns the
+camera, runs inference on a dedicated executor, and publishes only the newest result
+through the `mrfit/vision` channel. Add the exported model to
+`mobile/android/app/src/main/assets/rtmpose_s_256x192_int8_fp16.onnx` before testing
+Real mode on a phone. The binary is intentionally not stored in Git.
+
 What it must do:
 
 1. **Capabilities.** A pipeline name, `keypointSet: 'coco17'`, a max fps.

@@ -23,7 +23,8 @@ class MockVisionPipeline implements VisionPipeline {
   static const lumbarExtraLeanDeg = 30.0;
 
   @override
-  VisionCapabilities get capabilities => const VisionCapabilities(pipelineName: 'MockVisionPipeline');
+  VisionCapabilities get capabilities =>
+      const VisionCapabilities(pipelineName: 'MockVisionPipeline');
 
   @override
   void setTargetFps(int fps) => _fps = fps.clamp(1, 60);
@@ -32,7 +33,8 @@ class MockVisionPipeline implements VisionPipeline {
   int get targetFps => _fps;
 
   @override
-  Stream<VisionFrameResult> analyze(CameraFrame f) => Stream.value(frameAt(f.tMonoNs));
+  Stream<VisionFrameResult> analyze(CameraFrame f) =>
+      Stream.value(frameAt(f.tMonoNs));
 
   /// Pure: the skeleton at phone time [tMonoNs].
   VisionFrameResult frameAt(int tMonoNs) {
@@ -48,24 +50,41 @@ class MockVisionPipeline implements VisionPipeline {
       f + asym / 2,
       f - asym / 2,
       valgus: faults.contains(FaultFlag.valgus) ? depthFrac : 0,
-      extraLeanDeg: faults.contains(FaultFlag.lumbarFlexion) ? lumbarExtraLeanDeg * depthFrac : 0,
+      extraLeanDeg: faults.contains(FaultFlag.lumbarFlexion)
+          ? lumbarExtraLeanDeg * depthFrac
+          : 0,
     );
     final rng = SeededRandom(s.seed * 7919 + (tMonoNs ~/ 1000000));
     final noisy = [
       for (final k in kp)
-        Keypoint(k.x + s.keypointNoiseStd * rng.gaussian(), k.y + s.keypointNoiseStd * rng.gaussian(),
-            math.min(1.0, k.confidence + 0.02 * rng.gaussian()).clamp(0.0, 1.0).toDouble()),
+        Keypoint(
+          k.x + s.keypointNoiseStd * rng.gaussian(),
+          k.y + s.keypointNoiseStd * rng.gaussian(),
+          math
+              .min(1.0, k.confidence + 0.02 * rng.gaussian())
+              .clamp(0.0, 1.0)
+              .toDouble(),
+        ),
     ];
+    final framing = world.framingScore(tMonoNs);
     return VisionFrameResult(
       tMonoNs: tMonoNs,
       keypoints: noisy,
       personInFrame: true,
-      framingScore: world.framingScore(tMonoNs),
+      framingScore: framing,
+      framingState: framing >= 0.8
+          ? FramingState.framingOk
+          : (framing > 0
+                ? FramingState.stepBackLowerLimbsHidden
+                : FramingState.searching),
     );
   }
 
   /// Pure: frames at the target FPS over a whole generated set (tests).
-  List<VisionFrameResult> generateSet({required int startNs, required double durationS}) {
+  List<VisionFrameResult> generateSet({
+    required int startNs,
+    required double durationS,
+  }) {
     final period = (1e9 / _fps).round();
     final n = (durationS * _fps).ceil();
     return [for (var i = 0; i < n; i++) frameAt(startNs + i * period)];

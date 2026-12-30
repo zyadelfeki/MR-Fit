@@ -41,6 +41,14 @@ android {
     }
 }
 
+dependencies {
+    // Native camera and on-device pose runtime used by mobile/vision/.
+    implementation("androidx.camera:camera-camera2:1.4.2")
+    implementation("androidx.camera:camera-lifecycle:1.4.2")
+    implementation("androidx.camera:camera-core:1.4.2")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
+}
+
 kotlin {
     compilerOptions {
         jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
