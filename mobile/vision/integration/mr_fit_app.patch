@@ -1,0 +1,375 @@
+diff --git a/mobile/lib/app/bindings.dart b/mobile/lib/app/bindings.dart
+index c37bad8..e6de125 100644
+--- a/mobile/lib/app/bindings.dart
++++ b/mobile/lib/app/bindings.dart
+@@ -23,6 +23,7 @@ import '../domain/session/session_ports.dart';
+ import '../domain/timesync/time_sync.dart';
+ import '../domain/vision/vision_pipeline.dart';
+ import '../domain/workout/workout_models.dart';
++import 'session/session_controller.dart';
+ 
+ enum SourceMode { mock, real }
+ 
+@@ -67,6 +68,15 @@ final simulationHooksProvider = Provider<SimulationHooks?>((ref) {
+   return ref.watch(mockWorldProvider);
+ });
+ 
++RealVisionPipeline realVisionPipeline(Ref ref) {
++  final p = RealVisionPipeline(
++    clock: ref.watch(monotonicClockProvider),
++    exercise: () => ref.read(sessionControllerProvider).exercise,
++  );
++  ref.onDispose(p.stop);
++  return p;
++}
++
+ List<Override> sourceOverrides(SourceMode mode) => switch (mode) {
+       SourceMode.mock => [
+           sourceModeProvider.overrideWithValue(SourceMode.mock),
+@@ -83,6 +93,6 @@ List<Override> sourceOverrides(SourceMode mode) => switch (mode) {
+           sourceModeProvider.overrideWithValue(SourceMode.real),
+           timeSyncProvider.overrideWith((ref) => TapTimeSync()),
+           sensorSourceProvider.overrideWith((ref) => RealSensorSource(timeSync: ref.watch(timeSyncProvider))),
+-          visionPipelineProvider.overrideWith((ref) => RealVisionPipeline()),
++          visionPipelineProvider.overrideWith(realVisionPipeline),
+         ],
+     };
+diff --git a/mobile/lib/data/vision/real/real_vision_pipeline.dart b/mobile/lib/data/vision/real/real_vision_pipeline.dart
+index 4cddac9..0a966f8 100644
+--- a/mobile/lib/data/vision/real/real_vision_pipeline.dart
++++ b/mobile/lib/data/vision/real/real_vision_pipeline.dart
+@@ -1,30 +1,140 @@
+-// REAL SLOT — concrete pose runtime goes here (TFLite MoveNet, MediaPipe Pose, ...).
+-// Undecided (docs/DECISIONS.md O-2/O-3). See docs/INTEGRATION_GUIDE.md.
+-//
+-// To implement:
+-//  1. Convert CameraFrame.planes (YUV420 from the camera plugin) to the model input.
+-//  2. Run inference OFF the UI thread (isolate / platform thread).
+-//  3. Return COCO-17 keypoints normalised to 0..1 (x right, y down) with confidences,
+-//     personInFrame, and a framingScore (whole body visible) for Phase 3.
+-//  4. Honour setTargetFps (30 live, 10 at rest) by dropping frames.
+-//  5. Bind it in lib/app/bindings.dart and run test/data/vision_pipeline_contract_test.dart.
++/// REAL. Pose pipeline on the phone's back camera: RTMPose-s through the `mr_fit_vision`
++/// plugin (mobile/vision/). The plugin owns the camera; pixels never reach Dart.
++///
++/// The session asks for results on a timer ([analyze]); each call answers with the newest
++/// frame it has not returned yet, or with nothing. The interface has no "stop", so the
++/// camera closes by itself once the session has stopped asking.
++library;
+ 
++import 'dart:async';
++
++import 'package:mr_fit_vision/mr_fit_vision.dart';
++import 'package:permission_handler/permission_handler.dart';
++
++import '../../../core/clock.dart';
+ import '../../../domain/vision/vision_models.dart';
+ import '../../../domain/vision/vision_pipeline.dart';
++import '../../../domain/workout/workout_models.dart';
++
++/// Thrown by [RealVisionPipeline.analyze]. The session shows the message of an
++/// [UnimplementedError] and stops asking, which is what a missing camera needs too.
++class VisionUnavailable extends UnimplementedError {
++  VisionUnavailable(String super.message);
++}
++
++Future<bool> _askForCamera() async => (await Permission.camera.request()).isGranted;
+ 
+ class RealVisionPipeline implements VisionPipeline {
++  RealVisionPipeline({
++    required this.clock,
++    required this.exercise,
++    MrFitVision? vision,
++    this.requestPermission = _askForCamera,
++    this.idleTimeout = const Duration(seconds: 3),
++  }) : _vision = vision ?? MrFitVision();
++
++  final MonotonicClock clock;
++
++  /// Current exercise; it selects the framing guide. Read on every [analyze].
++  final Exercise? Function() exercise;
++  final Future<bool> Function() requestPermission;
++  final Duration idleTimeout;
++
++  static const _maxAgeNs = 200 * 1000000;
++
++  final MrFitVision _vision;
++  final _aligner = ClockAligner();
++  StreamSubscription<VisionPose>? _poses;
++  Timer? _idle;
++  Exercise? _runningExercise;
++  VisionFrameResult? _newest;
++  String? _failure;
+   int _fps = 30;
+ 
+   @override
+-  VisionCapabilities get capabilities => const VisionCapabilities(pipelineName: 'unimplemented');
++  VisionCapabilities get capabilities => const VisionCapabilities(pipelineName: 'RTMPose-s');
+ 
+   @override
+-  Stream<VisionFrameResult> analyze(CameraFrame f) =>
+-      throw UnimplementedError('REAL SLOT: no pose model chosen yet (O-3)');
++  void setTargetFps(int fps) {
++    _fps = fps.clamp(1, 30);
++    if (_poses != null) unawaited(_vision.setTargetFps(_fps));
++  }
+ 
+   @override
+-  void setTargetFps(int fps) => _fps = fps;
++  int get targetFps => _fps;
+ 
+   @override
+-  int get targetFps => _fps;
++  Stream<VisionFrameResult> analyze(CameraFrame f) {
++    if (_failure case final message?) {
++      _failure = null; // the next session tries again
++      throw VisionUnavailable(message);
++    }
++    _idle?.cancel();
++    _idle = Timer(idleTimeout, stop);
++
++    final wanted = exercise() ?? Exercise.squat;
++    if (_poses == null) {
++      _start(wanted);
++    } else if (wanted != _runningExercise) {
++      _runningExercise = wanted;
++      _newest = null;
++      unawaited(_vision.setExercise(wanted.wire));
++    }
++
++    final r = _newest;
++    _newest = null;
++    if (r == null || f.tMonoNs - r.tMonoNs > _maxAgeNs) return const Stream.empty();
++    return Stream.value(r);
++  }
++
++  void stop() {
++    _idle?.cancel();
++    final poses = _poses;
++    if (poses == null) return;
++    _poses = null;
++    _newest = null;
++    unawaited(poses.cancel());
++    unawaited(_vision.stop());
++  }
++
++  void _start(Exercise wanted) {
++    _runningExercise = wanted;
++    final poses = _poses = _vision.poses.listen(_onPose, onError: (Object e) => _fail('Camera: $e'));
++    unawaited(() async {
++      try {
++        final granted = await requestPermission();
++        if (_poses != poses) return; // stopped while the dialog was open
++        if (!granted) return _fail('Allow camera access to track your movement');
++        await _vision.start(exercise: _runningExercise!.wire, fps: _fps);
++      } on Exception catch (e) {
++        _fail('Camera: $e');
++      }
++    }());
++  }
++
++  void _fail(String message) {
++    if (_poses == null) return;
++    stop();
++    _failure = message;
++  }
++
++  void _onPose(VisionPose p) {
++    final now = clock.nowNs();
++    _aligner.observe(sentNs: p.sentNs, receivedAppNs: now);
++    final captured = _aligner.toAppNs(p.captureNs);
++    _newest = VisionFrameResult(
++      tMonoNs: captured < now ? captured : now,
++      keypoints: [
++        // Square coordinates: the engine computes angles from x and y directly.
++        for (var i = 0; i < Coco17.count; i++)
++          if (p.squarePosition(i) case (final x, final y)) Keypoint(x, y, p.confidence(i)),
++      ],
++      personInFrame: p.personVisible,
++      framingScore: switch (p.framing) {
++        FramingState.framingOk => 1.0,
++        FramingState.stepBack => 0.5,
++        FramingState.searching => 0.0,
++      },
++    );
++  }
+ }
+diff --git a/mobile/pubspec.yaml b/mobile/pubspec.yaml
+index db9214a..8c23846 100644
+--- a/mobile/pubspec.yaml
++++ b/mobile/pubspec.yaml
+@@ -31,6 +31,8 @@ dependencies:
+   uuid: ^4.6.0
+   permission_handler: ^13.0.2
+   collection: ^1.19.1
++  mr_fit_vision:           # camera pose pipeline (Engineer 1)
++    path: vision
+ 
+ dev_dependencies:
+   flutter_test:
+diff --git a/mobile/test/app/bindings_test.dart b/mobile/test/app/bindings_test.dart
+index 7e99a85..dfbd193 100644
+--- a/mobile/test/app/bindings_test.dart
++++ b/mobile/test/app/bindings_test.dart
+@@ -7,7 +7,6 @@ import 'package:mr_fit/data/sensors/mock/mock_sensor_source.dart';
+ import 'package:mr_fit/data/sensors/real/real_sensor_source.dart';
+ import 'package:mr_fit/data/timesync/tap_time_sync.dart';
+ import 'package:mr_fit/data/vision/mock/mock_vision_pipeline.dart';
+-import 'package:mr_fit/data/vision/real/real_vision_pipeline.dart';
+ import 'package:mr_fit/domain/sensors/sensor_source.dart';
+ import 'package:mr_fit/domain/vision/vision_pipeline.dart';
+ import 'package:mr_fit/domain/workout/workout_models.dart';
+@@ -37,7 +36,7 @@ void main() {
+         sourceModeProvider.overrideWithValue(SourceMode.real),
+         timeSyncProvider.overrideWith((ref) => TapTimeSync()),
+         sensorSourceProvider.overrideWith(sensor ?? (ref) => RealSensorSource(timeSync: ref.watch(timeSyncProvider))),
+-        visionPipelineProvider.overrideWith(vision ?? (ref) => RealVisionPipeline()),
++        visionPipelineProvider.overrideWith(vision ?? realVisionPipeline),
+         simulationHooksProvider.overrideWithValue(null),
+       ];
+ 
+diff --git a/mobile/test/data/real_vision_pipeline_test.dart b/mobile/test/data/real_vision_pipeline_test.dart
+new file mode 100644
+index 0000000..ffaaf61
+--- /dev/null
++++ b/mobile/test/data/real_vision_pipeline_test.dart
+@@ -0,0 +1,139 @@
++// RealVisionPipeline against a fake plugin: what the session relies on, without a camera.
++import 'dart:async';
++import 'dart:typed_data';
++
++import 'package:flutter_test/flutter_test.dart';
++import 'package:mr_fit/core/clock.dart';
++import 'package:mr_fit/data/vision/real/real_vision_pipeline.dart';
++import 'package:mr_fit/domain/vision/vision_models.dart';
++import 'package:mr_fit/domain/workout/workout_models.dart';
++import 'package:mr_fit_vision/mr_fit_vision.dart';
++
++class FakeVision implements MrFitVision {
++  final log = <String>[];
++  final controller = StreamController<VisionPose>.broadcast(sync: true);
++
++  @override
++  Stream<VisionPose> get poses => controller.stream;
++  @override
++  Future<void> start({required String exercise, int fps = 30, PoseBackend backend = PoseBackend.rtmpose}) async =>
++      log.add('start $exercise $fps');
++  @override
++  Future<void> stop() async => log.add('stop');
++  @override
++  Future<void> setExercise(String exercise) async => log.add('exercise $exercise');
++  @override
++  Future<void> setTargetFps(int fps) async => log.add('fps $fps');
++  @override
++  Future<void> setBackend(PoseBackend backend) async {}
++}
++
++const ms = 1000000;
++
++/// Android's clock runs 5 s ahead of the app's.
++VisionPose pose({required int capturedAppNs, required int sentAppNs, FramingState framing = FramingState.framingOk}) =>
++    VisionPose(
++      keypoints: Float32List.fromList([for (var i = 0; i < 17; i++) ...[0.0, i / 16, 0.9]]),
++      width: 480,
++      height: 640,
++      captureNs: capturedAppNs + 5000 * ms,
++      sentNs: sentAppNs + 5000 * ms,
++      framing: framing,
++      cameraView: CameraView.side,
++      personVisible: true,
++      latencyMs: 15,
++    );
++
++void main() {
++  late FakeVision vision;
++  late FakeClock clock;
++  late Exercise? exercise;
++  late bool granted;
++  late RealVisionPipeline p;
++
++  setUp(() {
++    vision = FakeVision();
++    clock = FakeClock(1000 * ms);
++    exercise = Exercise.squat;
++    granted = true;
++    p = RealVisionPipeline(
++        clock: clock, exercise: () => exercise, vision: vision, requestPermission: () async => granted);
++    addTearDown(p.stop);
++  });
++
++  Future<List<VisionFrameResult>> ask() =>
++      p.analyze(CameraFrame(tMonoNs: clock.nowNs(), width: 0, height: 0)).toList();
++
++  test('opens the camera on the first request and returns each frame once, on the app clock', () async {
++    expect(await ask(), isEmpty);
++    await pumpEventQueue();
++    expect(vision.log, ['start squat 30']);
++
++    vision.controller.add(pose(capturedAppNs: 970 * ms, sentAppNs: 1000 * ms));
++    final r = (await ask()).single;
++    expect(r.tMonoNs, 970 * ms);
++    expect(r.framingScore, 1.0);
++    expect(await ask(), isEmpty, reason: 'not the same frame twice');
++  });
++
++  test('keypoints are in square coordinates: 480x640 is centred, not stretched', () async {
++    await ask();
++    vision.controller.add(pose(capturedAppNs: 990 * ms, sentAppNs: 1000 * ms));
++    final k = (await ask()).single.keypoints;
++    expect(k, hasLength(Coco17.count));
++    expect(k.first.x, closeTo(80 / 640, 1e-9));
++    expect(k.last.y, closeTo(1, 1e-9));
++  });
++
++  test('stale frames are not returned', () async {
++    await ask();
++    vision.controller.add(pose(capturedAppNs: 990 * ms, sentAppNs: 1000 * ms));
++    clock.advance(const Duration(milliseconds: 300));
++    expect(await ask(), isEmpty);
++  });
++
++  test('step back and searching stay below the session threshold of 0.8', () async {
++    await ask();
++    for (final f in [FramingState.stepBack, FramingState.searching]) {
++      vision.controller.add(pose(capturedAppNs: 990 * ms, sentAppNs: 1000 * ms, framing: f));
++      expect((await ask()).single.framingScore, lessThan(0.8));
++    }
++  });
++
++  test('follows the exercise and the frame rate', () async {
++    await ask();
++    await pumpEventQueue();
++    exercise = Exercise.pushUp;
++    await ask();
++    p.setTargetFps(10);
++    expect(p.targetFps, 10);
++    expect(vision.log, ['start squat 30', 'exercise push_up', 'fps 10']);
++  });
++
++  test('a refused permission is reported once, then the next session can retry', () async {
++    granted = false;
++    await ask();
++    await pumpEventQueue();
++    expect(ask, throwsA(isA<UnimplementedError>()));
++    granted = true;
++    await ask();
++    await pumpEventQueue();
++    expect(vision.log.last, 'start squat 30');
++  });
++
++  test('a camera failure closes the camera and is reported', () async {
++    await ask();
++    await pumpEventQueue();
++    vision.controller.addError(Exception('in use'));
++    expect(vision.log.last, 'stop');
++    expect(ask, throwsA(isA<VisionUnavailable>()));
++  });
++
++  testWidgets('closes the camera when the session stops asking', (tester) async {
++    p.analyze(CameraFrame(tMonoNs: clock.nowNs(), width: 0, height: 0));
++    await tester.pump(const Duration(seconds: 2));
++    expect(vision.log, isNot(contains('stop')));
++    await tester.pump(const Duration(seconds: 2));
++    expect(vision.log, contains('stop'));
++  });
++}
