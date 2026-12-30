@@ -47,7 +47,7 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:1.4.2")
     implementation("androidx.camera:camera-core:1.4.2")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
-    implementation("com.google.mediapipe:tasks-vision:1.5.0")
+    implementation("com.google.mediapipe:tasks-vision:0.10.35")
 }
 
 kotlin {
