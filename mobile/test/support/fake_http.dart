@@ -24,9 +24,14 @@ typedef FakeHandler = Future<FakeReply> Function(SeenRequest req);
 /// In-process stand-in for the backend: route by "METHOD /path" (path without host).
 class FakeHttp implements HttpClientAdapter {
   final Map<String, FakeHandler> _routes = {};
+  final List<({String method, String prefix, FakeHandler handler})> _prefixRoutes = [];
   final List<SeenRequest> seen = [];
 
   void on(String method, String path, FakeHandler handler) => _routes['$method $path'] = handler;
+
+  void onPrefix(String method, String prefix, FakeHandler handler) {
+    _prefixRoutes.add((method: method, prefix: prefix, handler: handler));
+  }
 
   void reply(String method, String path, int status, [Object? body]) => on(method, path, (_) async => (status, body));
 
@@ -37,7 +42,12 @@ class FakeHttp implements HttpClientAdapter {
     final uri = options.uri;
     final req = SeenRequest(options.method, uri.path, uri.queryParameters, Map.of(options.headers), options.data);
     seen.add(req);
-    final h = _routes['${options.method} ${uri.path}'];
+    final prefixMatches = _prefixRoutes
+        .where((route) => route.method == options.method && uri.path.startsWith(route.prefix))
+        .map((route) => route.handler)
+        .toList();
+    final h = _routes['${options.method} ${uri.path}'] ??
+        (prefixMatches.isEmpty ? null : prefixMatches.first);
     if (h == null) {
       return ResponseBody.fromString(jsonEncode({'detail': 'Not Found'}), 404, headers: _json);
     }
