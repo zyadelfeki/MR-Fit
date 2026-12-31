@@ -60,12 +60,9 @@ must be checked with the real device.
 
 ## Pose model (`RealVisionPipeline`)
 
-The Android implementation is now in `mobile/vision/` and is exposed to Dart by
-`mobile/android/app/src/main/kotlin/com/mrfit/mr_fit/VisionBridge.kt`. CameraX owns the
-camera, runs inference on a dedicated executor, and publishes only the newest result
-through the `mrfit/vision` channel. Add the exported model to
-`mobile/android/app/src/main/assets/rtmpose_s_256x192_int8_fp16.onnx` before testing
-Real mode on a phone. The binary is intentionally not stored in Git.
+Implemented by the `mr_fit_vision` plugin in `mobile/vision/` and its adapter,
+`RealVisionPipeline`. The plugin owns the camera and bundles its models. See
+`mobile/vision/README.md` for coordinates, clocks and thresholds.
 
 What it must do:
 
@@ -77,13 +74,11 @@ What it must do:
 3. **Frame rate.** Honour `setTargetFps` (30 during a set, 10 at rest) by dropping frames.
    Run inference off the UI thread (isolate or platform thread).
 
-**Camera frames: read this before starting.** There is no camera code in the app yet.
-The session calls `analyze(CameraFrame(...))` on a timer at the target fps with an
-**empty** frame that carries only the time (D-078). A real pipeline should therefore own
-the camera (`camera` 0.12 is already a dependency: `CameraController.startImageStream`,
-`CAMERA` permission). Each `analyze` call then answers with its newest result, stamped with
-that frame's **capture** time on the phone monotonic clock. The contract test allows a
-result up to 200 ms older than the request.
+**Camera frames.** The session calls `analyze(CameraFrame(...))` on a timer at the target
+fps with an **empty** frame that carries only the time (D-078). The real pipeline therefore
+owns the camera. Each `analyze` call answers with its newest result, stamped with that
+frame's **capture** time on the phone monotonic clock. The contract test allows a result up
+to 200 ms older than the request.
 
 **Camera preview: not covered by the one-binding rule.** The session screens draw the
 skeleton on black, labelled "SIMULATED POSE" in Mock mode (`SkeletonView` in

@@ -6,28 +6,29 @@ import com.google.mediapipe.framework.image.MPImage
 import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker
+import java.nio.ByteBuffer
 
 /**
  * Version A fallback: MediaPipe BlazePose, which also yields hip-relative 3D in metres.
  *
  * MediaPipe finds and tracks the person itself, so the ROI is ignored. Its 33 landmarks are
- * reduced to COCO-17 for the shared 2D output. [modelAsset] is a pose_landmarker_*.task asset.
+ * reduced to COCO-17 for the shared 2D output. [model] holds a pose_landmarker_*.task file.
  */
-class BlazePoseEstimator(context: Context, modelAsset: String) : PoseEstimator {
+class BlazePoseEstimator(context: Context, model: ByteArray) : PoseEstimator {
     private val landmarker = PoseLandmarker.createFromOptions(
         context,
         PoseLandmarker.PoseLandmarkerOptions.builder()
-            .setBaseOptions(BaseOptions.builder().setModelAssetPath(modelAsset).build())
+            .setBaseOptions(BaseOptions.builder().setModelAssetBuffer(direct(model)).build())
             .setRunningMode(RunningMode.VIDEO)
             .setNumPoses(1)
             .build(),
     )
 
+    private var scratch: ByteBuffer? = null
+
     override fun estimate(frame: RgbaFrame, roi: Roi, timestampMs: Long, out: PoseEstimate): Boolean {
         out.clear()
-        require(frame.rowStride == frame.width * 4) { "MediaPipe needs a tightly packed frame" }
-        frame.pixels.rewind()
-        val image = ByteBufferImageBuilder(frame.pixels, frame.width, frame.height, MPImage.IMAGE_FORMAT_RGBA).build()
+        val image = ByteBufferImageBuilder(packed(frame), frame.width, frame.height, MPImage.IMAGE_FORMAT_RGBA).build()
         val result = image.use { landmarker.detectForVideo(it, timestampMs) }
         val image2D = result.landmarks().firstOrNull() ?: return false
         val world = result.worldLandmarks().firstOrNull() ?: return false
@@ -51,7 +52,26 @@ class BlazePoseEstimator(context: Context, modelAsset: String) : PoseEstimator {
 
     override fun close() = landmarker.close()
 
+    /** MediaPipe needs rows without padding, which cameras do not guarantee. */
+    private fun packed(frame: RgbaFrame): ByteBuffer {
+        val rowBytes = frame.width * 4
+        if (frame.rowStride == rowBytes) return frame.pixels.duplicate().apply { rewind() }
+        val target = scratch?.takeIf { it.capacity() == rowBytes * frame.height }
+            ?: ByteBuffer.allocateDirect(rowBytes * frame.height).also { scratch = it }
+        target.clear()
+        val source = frame.pixels.duplicate()
+        for (y in 0 until frame.height) {
+            source.limit(y * frame.rowStride + rowBytes).position(y * frame.rowStride)
+            target.put(source)
+        }
+        target.rewind()
+        return target
+    }
+
     companion object {
+        private fun direct(bytes: ByteArray): ByteBuffer =
+            ByteBuffer.allocateDirect(bytes.size).apply { put(bytes).rewind() }
+
         /** BlazePose index of each COCO keypoint: nose, eyes, ears, then left/right limb pairs. */
         internal val COCO_FROM_BLAZEPOSE =
             intArrayOf(0, 2, 5, 7, 8, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28)

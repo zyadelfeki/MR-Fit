@@ -46,6 +46,3 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
-
-# Local exported pose model (large binary)
-android/app/src/main/assets/*.onnx

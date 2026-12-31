@@ -31,21 +31,9 @@ from the emulator, or `http://<PC-LAN-IP>:8000` from a phone.
 
 ### Real Android vision
 
-The native implementation from `mobile/vision/` is compiled into the Android app. The
-Flutter `RealVisionPipeline` talks to it through the `mrfit/vision` method channel.
-CameraX owns the camera and keeps only the newest RGBA frame on a single inference
-executor. The Android side applies RTMPose, One-Euro smoothing, and the debounced
-framing validator before returning a result to Dart.
-
-To enable pose inference, export the model described in `mobile/vision/README.md` and
-place it at:
-
-```text
-mobile/android/app/src/main/assets/rtmpose_s_256x192_int8_fp16.onnx
-```
-
-If the asset is absent, the app still builds and launches safely, but Real mode stays
-in `SEARCHING` until a model is supplied. Mock mode does not request camera permission.
+The `mr_fit_vision` plugin in `mobile/vision/` owns the camera, runs the pose model and
+returns keypoints only. `RealVisionPipeline` adapts it to the session. The models are part
+of the plugin. Camera permission is requested when a Real session reaches positioning.
 
 The framing contract exposes `FRAMING_OK`, `STEP_BACK_LOWER_LIMBS_HIDDEN`, and
 `SEARCHING`. A complete left or right side is sufficient. Confidence below 0.35 is

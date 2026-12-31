@@ -7,7 +7,6 @@ import 'package:mr_fit/data/sensors/mock/mock_sensor_source.dart';
 import 'package:mr_fit/data/sensors/real/real_sensor_source.dart';
 import 'package:mr_fit/data/timesync/tap_time_sync.dart';
 import 'package:mr_fit/data/vision/mock/mock_vision_pipeline.dart';
-import 'package:mr_fit/data/vision/real/real_vision_pipeline.dart';
 import 'package:mr_fit/domain/sensors/sensor_source.dart';
 import 'package:mr_fit/domain/vision/vision_pipeline.dart';
 import 'package:mr_fit/domain/workout/workout_models.dart';
@@ -25,10 +24,11 @@ void main() {
     expect(c.read(anyMockActiveProvider), isTrue);
   });
 
-  test('real mode with only real bindings: real', () {
+  test('real mode keeps the mock sensor until the BLE device is connected', () {
     final c = container(sourceOverrides(SourceMode.real));
-    expect(c.read(dataSourceProvider), DataSource.real);
-    expect(c.read(anyMockActiveProvider), isFalse);
+    expect(c.read(dataSourceProvider), DataSource.simulated);
+    expect(c.read(sensorSimulatedProvider), isTrue);
+    expect(c.read(anyMockActiveProvider), isTrue);
   });
 
   // The Real list from sourceOverrides with one line swapped back to a Mock* binding,
@@ -37,7 +37,7 @@ void main() {
         sourceModeProvider.overrideWithValue(SourceMode.real),
         timeSyncProvider.overrideWith((ref) => TapTimeSync()),
         sensorSourceProvider.overrideWith(sensor ?? (ref) => RealSensorSource(timeSync: ref.watch(timeSyncProvider))),
-        visionPipelineProvider.overrideWith(vision ?? (ref) => RealVisionPipeline()),
+        visionPipelineProvider.overrideWith(vision ?? realVisionPipeline),
         simulationHooksProvider.overrideWithValue(null),
       ];
 
@@ -51,6 +51,6 @@ void main() {
     expect(sensor.read(dataSourceProvider), DataSource.simulated);
     expect(sensor.read(sensorSimulatedProvider), isTrue);
 
-    expect(container(realWith()).read(dataSourceProvider), DataSource.real, reason: 'same list, nothing swapped');
+    expect(container(realWith()).read(dataSourceProvider), DataSource.real, reason: 'explicit helper keeps real sensor');
   });
 }

@@ -12,7 +12,6 @@ import 'package:flutter_riverpod/misc.dart' show Override;
 import '../data/sensors/mock/mock_sensor_source.dart';
 import '../data/sensors/mock/mock_world.dart';
 import '../data/sensors/mock/scenarios.dart';
-import '../data/sensors/real/real_sensor_source.dart';
 import '../data/timesync/mock_time_sync.dart';
 import '../data/timesync/tap_time_sync.dart';
 import '../data/vision/mock/mock_vision_pipeline.dart';
@@ -23,6 +22,7 @@ import '../domain/session/session_ports.dart';
 import '../domain/timesync/time_sync.dart';
 import '../domain/vision/vision_pipeline.dart';
 import '../domain/workout/workout_models.dart';
+import 'session/session_controller.dart';
 
 enum SourceMode { mock, real }
 
@@ -95,6 +95,15 @@ final simulationHooksProvider = Provider<SimulationHooks?>((ref) {
   return ref.watch(mockWorldProvider);
 });
 
+RealVisionPipeline realVisionPipeline(Ref ref) {
+  final p = RealVisionPipeline(
+    clock: ref.watch(monotonicClockProvider),
+    exercise: () => ref.read(sessionControllerProvider).exercise,
+  );
+  ref.onDispose(p.stop);
+  return p;
+}
+
 List<Override> sourceOverrides(SourceMode mode) => switch (mode) {
   SourceMode.mock => [
     sourceModeProvider.overrideWithValue(SourceMode.mock),
@@ -115,15 +124,15 @@ List<Override> sourceOverrides(SourceMode mode) => switch (mode) {
   SourceMode.real => [
     sourceModeProvider.overrideWithValue(SourceMode.real),
     timeSyncProvider.overrideWith((ref) => TapTimeSync()),
+    // Zyad's BLE sensor is not connected yet. Keep the deterministic mock
+    // sensor in Real mode so the camera pipeline can be tested through pairing
+    // and the session flow without stopping at the first phase.
     sensorSourceProvider.overrideWith(
-      (ref) => RealSensorSource(timeSync: ref.watch(timeSyncProvider)),
+      (ref) => MockSensorSource(
+        world: ref.watch(mockWorldProvider),
+        timeSync: ref.watch(timeSyncProvider),
+      ),
     ),
-    visionPipelineProvider.overrideWith((ref) {
-      final pipeline = RealVisionPipeline();
-      ref.onDispose(() {
-        pipeline.dispose();
-      });
-      return pipeline;
-    }),
+    visionPipelineProvider.overrideWith(realVisionPipeline),
   ],
 };

@@ -31,6 +31,8 @@ dependencies:
   uuid: ^4.6.0
   permission_handler: ^13.0.2
   collection: ^1.19.1
+  mr_fit_vision:           # camera pose pipeline (Engineer 1)
+    path: vision
 
 dev_dependencies:
   flutter_test:
